@@ -85,6 +85,7 @@ one receipt. Raw data for every number is committed under
 | Batching with 5 ms handlers, 64 workers, drain rate | 3,134 jobs/s | 4,235 jobs/s (1.35x) | [raw](bench/runs/20261222T033623Z-b1aee847d0fe-handler-5ms/runs.jsonl) |
 | Median queue wait, jobs arriving one at a time, 4 workers | 42.6 ms (polling every 250 ms) | 1.0 ms (LISTEN/NOTIFY) | [raw](bench/runs/20261222T042850Z-007429de5088-trickle-50/runs.jsonl) |
 | Median queue wait, jobs arriving one at a time, 16 workers | 11.2 ms (polling every 250 ms) | 1.0 ms (LISTEN/NOTIFY) | [raw](bench/runs/20261222T042850Z-007429de5088-trickle-50/runs.jsonl) |
+| Single-row enqueue, 8 producers, wake-up notifications throttled | 3,865 jobs/s (no notifications) | 3,780 jobs/s (0.98x) | [raw](bench/runs/20261222T060235Z-a212aee2fb12-enqueue-notify-throttled/runs.jsonl) |
 
 Local runs on Intel(R) Xeon(R) Processor @ 2.30GHz, 4 logical CPUs, 16473128 kB RAM; go1.27.5; PostgreSQL 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1) on the same machine. Not a production deployment. Method and caveats: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -115,6 +116,17 @@ What the numbers say:
   reach if the queue cost nothing. With 5 ms jobs the queue starts to matter
   around 64 workers, where batching raised throughput from 3,134 to 4,235
   jobs/s. ([details](BENCHMARKS.md#handlers-that-do-work-5-ms-and-50-ms-per-job))
+- **Wake-ups no longer slow down enqueue.** PostgreSQL makes transactions
+  that sent a `NOTIFY` take turns at commit, so one notification per insert
+  cut parallel single-row enqueue from 3,526 to 2,014 jobs/s. Sending at most
+  one per queue every 5 ms brought it to 3,780 against 3,865 without
+  notifications, while an idle worker still picks up a new job in about
+  1 ms. ([details](BENCHMARKS.md#wake-up-notifications-under-heavy-enqueue-load))
+- **It holds at one million jobs, and the obvious database setting did not
+  help.** One million jobs drained at 3,178 jobs/s with 32 workers, every
+  job exactly once, at 0.85x the 10,000-job rate from the same session.
+  PostgreSQL's group commit (`commit_delay`) made every configuration slower.
+  ([details](BENCHMARKS.md#one-million-jobs))
 - **Prepared statements matter at one worker.** Preparing the hot-path
   statements took a single worker from 437 to 1,133 jobs/s, because each
   claim no longer pays for planning.
@@ -170,7 +182,8 @@ flowchart LR
 A job's life, in order:
 
 1. **Enqueue.** `POST /jobs` inserts the job and sends a `NOTIFY` in the same
-   statement, so the notification goes out only if the insert commits. A
+   statement, so the notification goes out only if the insert commits (at
+   most one per queue every 5 ms; later inserts in that window share one). A
    repeated `(queue, key)` returns the existing job instead of a duplicate.
 2. **Claim.** One short statement locks the next due row with
    `FOR UPDATE SKIP LOCKED`, marks it running with a lease token and an expiry
@@ -227,8 +240,10 @@ Three decisions carry most of the design:
 
 **Known limits**
 
-- Measured on one machine with PostgreSQL on the same host; not tested on a
-  separate database server or in production.
+- Measured on one machine with PostgreSQL on the same host, up to one
+  million jobs; not tested on a separate database server or in production.
+- The enqueue notification limit is per process, so many producer processes
+  each send their own notifications.
 - The HTTP API has no authentication and binds to 127.0.0.1.
 - The operations overview scans tables for counts and percentiles. That is
   fine at the sizes tested here (up to 100,000 jobs) but will not be at

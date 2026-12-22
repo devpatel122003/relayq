@@ -34,6 +34,17 @@ The page refreshes every 3 s (pause with the Auto-refresh button), works with
 a keyboard alone, follows the system light/dark setting, labels every status
 with text, and turns tables into stacked cards below 700 px.
 
+Accessibility check (axe-core 4.14.1 in headless Chromium, WCAG 2.1 A and AA
+plus best-practice rules, with a job timeline open): no violations in light,
+dark, forced-colors (Windows high contrast) or 375 px wide views. Checking
+the accessibility tree turned up two fixes: timeline times ran into the
+attempt tag ("+0.001sattempt 1"), and the job status had no label. Forced
+colors used to hide the retry bars and filled timeline dots, which are now
+drawn in system colors. The redrive dialog moves focus to its first field and
+returns it to the Redrive button on Escape. Not tested with a real screen
+reader (NVDA, VoiceOver) or on Windows itself; the forced-colors result is
+Chromium's emulation.
+
 Cost: the overview runs grouped counts over `jobs` and a percentile over
 recent `job_attempts`. Fine for local and benchmark sizes; cached for 1 s in
 the API. On a large table these would need summary tables.

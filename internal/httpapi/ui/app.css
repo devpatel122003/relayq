@@ -23,6 +23,7 @@ h2 { font-size: 1.05rem; margin: 0 0 .75rem; }
 .muted { color: var(--muted); }
 .small { font-size: .875rem; }
 .skip { position: absolute; left: -999px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .skip:focus { left: 1rem; top: .5rem; background: var(--card); padding: .5rem; z-index: 10; }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 
@@ -87,8 +88,8 @@ td.num, th.num { text-align: right; }
 .timeline li.k-bad::before { border-color: var(--bad); background: var(--bad); }
 .timeline li.k-ok::before { border-color: var(--ok); background: var(--ok); }
 .timeline li.k-warn::before { border-color: var(--warn); background: var(--warn); }
-.timeline .when { font-variant-numeric: tabular-nums; color: var(--muted); font-size: .85rem; margin-right: .5rem; }
-.timeline .tag { font-size: .75rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; margin-right: .35rem; }
+.timeline .when { font-variant-numeric: tabular-nums; color: var(--muted); font-size: .85rem; margin-right: .25rem; }
+.timeline .tag { font-size: .75rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; margin-right: .1rem; }
 .receipt { border: 1px dashed var(--line); border-radius: 6px; padding: .6rem .8rem; }
 .actions { display: flex; gap: .5rem; flex-wrap: wrap; justify-content: flex-end; margin-top: .75rem; }
 

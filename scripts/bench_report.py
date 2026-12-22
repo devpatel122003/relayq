@@ -355,7 +355,7 @@ def section_commit_delay(folders):
     """commit_delay 0 vs 1000 us, run in turn (A, B, A, B)."""
     rs = [dict(r, cd=int(f["name"].split("-commit-delay-")[1].split("-")[0])) for f in folders for r in f["runs"]]
     g = groups(rs, ["workers", "batch", "cd"])
-    out = ["### PostgreSQL group commit (`commit_delay`)", "",
+    out = [f"### `commit_delay` 0 against 1000 µs, {rs[0]['jobs']:,} jobs", "",
            "`commit_delay` makes a committing transaction wait up to that many microseconds so that other commits can share "
            "one transaction-log flush (it only applies when at least `commit_siblings`, default 5, other transactions are open). "
            f"Phased drain of {rs[0]['jobs']:,} jobs, pool {rs[0]['pool']}; the setting was changed on the database between folders, run in turn "
@@ -370,19 +370,25 @@ def section_commit_delay(folders):
     return out
 
 
-def section_million(run):
+def section_million(run, ref=None):
+    """ref: commit_delay=0 folders from the same session, 10,000 jobs, same settings."""
     rs = run["runs"]
     g = groups(rs, ["workers"])
     r0 = rs[0]
-    out = [f"### One million jobs", "",
+    out = [f"### One million jobs, pool of {r0['pool']}", "",
            f"Phased mode: {r0['jobs']:,} jobs enqueued in batches, then drained. Pool {r0['pool']}, batching on. " + provenance(run), "",
-           "Checks that rates hold once tables and indexes are ten times larger than in the 100,000-job runs. "
-           "Every run was validated: each job succeeded exactly once with one receipt.", "",
-           "| Workers | Runs | Enqueue, jobs/s | Drain, jobs/s (median) | min | max | Drain time, s |", "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+           "Every run was validated: each job succeeded exactly once with one receipt, with no lease expiries or retries. "
+           "The last column is the batched 10,000-job drain rate from the `commit_delay` 0 folders above, measured minutes earlier "
+           "in the same session with the same settings, so the two can be compared.", "",
+           "| Workers | Runs | Enqueue, jobs/s | Drain, jobs/s | Drain time, s | 10,000 jobs, same session, jobs/s |",
+           "| ---: | ---: | ---: | ---: | ---: | ---: |"]
+    refg = groups([r for f in (ref or []) for r in f["runs"] if r["batch"] == "all"], ["workers"])
     for (w,), v in g.items():
         d = stat(v, "drain_rate")
         secs = statistics.median(r0["jobs"] / r["drain_rate"] for r in v)
-        out.append(f"| {w} | {d['n']} | {fmt(stat(v, 'enqueue_rate'))} | {fmt(d)} | {d['min']:,.0f} | {d['max']:,.0f} | {secs:,.0f} |")
+        rr = stat(refg.get((w,), []), "drain_rate")
+        cmp = f"{fmt(rr)} ({d['median']/rr['median']:.2f}x)" if rr else "not run"
+        out.append(f"| {w} | {d['n']} | {fmt(stat(v, 'enqueue_rate'))} | {fmt(d)} | {secs:,.0f} | {cmp} |")
     return out
 
 
@@ -517,7 +523,7 @@ def main(folders):
     if len(cd) >= 2:
         md += section_commit_delay(cd) + [""]
     if "million" in runs:
-        md += section_million(runs["million"]) + [""]
+        md += section_million(runs["million"], [f for f in cd if "-commit-delay-0-" in f["name"]]) + [""]
     reg = sorted((runs[k] for k in runs if k.startswith("regress")), key=lambda f: f["name"])
     if len(reg) >= 2:
         md += section_regress(reg) + [""]

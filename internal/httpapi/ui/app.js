@@ -182,15 +182,15 @@ function renderJob(t) {
   if (j.status === "dead") actions.push(el("button", { type: "button", class: "danger", onclick: () => openRedrive(j.id) }, "Redrive…"));
   if (["ready", "scheduled", "running"].includes(j.status)) actions.push(el("button", { type: "button", onclick: () => cancelJob(j.id) }, "Cancel job"));
   return el("article", { "aria-labelledby": "job-h" },
-    el("div", { class: "jobhead" }, el("h3", { id: "job-h" }, `Job #${j.id}`), badge(j.status)),
+    el("div", { class: "jobhead" }, el("h3", { id: "job-h" }, `Job #${j.id}`), el("span", { class: "sr-only" }, "Status:"), badge(j.status)),
     el("dl", { class: "facts" }, facts.map(([k, v]) => el("div", {}, el("dt", {}, k), el("dd", {}, v)))),
     el("h3", { class: "small" }, "Attempt timeline"),
     el("ol", { class: "timeline" }, items.map((it) => {
       const [label, cls] = LABELS[it.kind] || [it.kind, ""];
       const dt = ((new Date(it.at) - start) / 1000).toFixed(3);
       return el("li", { class: cls },
-        el("span", { class: "when" }, `+${dt}s`),
-        it.attempt ? el("span", { class: "tag" }, `attempt ${it.attempt}`) : null,
+        el("span", { class: "when" }, `+${dt}s`), " ",
+        it.attempt ? el("span", { class: "tag" }, `attempt ${it.attempt}`) : null, it.attempt ? " " : null,
         el("strong", {}, label), " ", el("span", { class: "muted" }, describe(it)));
     })),
     el("h3", { class: "small" }, "Receipt"),

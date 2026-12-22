@@ -206,6 +206,39 @@ Queue wait = claim time minus enqueue time, by database clock. Claim statements 
 
 ![Queue wait with and without LISTEN wake-ups](docs/bench/wakeups.svg)
 
+### Cost of wake-up notifications on single-row enqueue
+
+Concurrent mode: 8 producers each insert one job per statement while 4 workers drain (10,000 jobs per run, pool 12). Notifications on and off alternate within each folder. Enqueue rate = jobs accepted per second of enqueue time; end-to-end = jobs finished per second from the first enqueue. Raw data: [ae0dff90689c](bench/runs/20261222T051328Z-ae0dff90689c-enqueue-notify-ab/runs.jsonl), [a212aee2fb12](bench/runs/20261222T060235Z-a212aee2fb12-enqueue-notify-throttled/runs.jsonl).
+
+| Revision | Notifications | Runs | Enqueue, jobs/s | End-to-end, jobs/s |
+| --- | --- | ---: | ---: | ---: |
+| `ae0dff90689c` | off | 5 | 3,526 (3,337–3,781) | 1,464 (1,352–1,503) |
+| `ae0dff90689c` | one per enqueue | 5 | 2,014 (1,883–2,265) | 1,258 (1,043–1,485) |
+| `a212aee2fb12` | off | 5 | 3,865 (3,722–4,188) | 1,566 (1,329–1,642) |
+| `a212aee2fb12` | throttled (one per queue per 5 ms) | 5 | 3,780 (3,547–3,840) | 1,371 (1,275–1,551) |
+
+### `commit_delay` 0 against 1000 µs, 10,000 jobs
+
+`commit_delay` makes a committing transaction wait up to that many microseconds so that other commits can share one transaction-log flush (it only applies when at least `commit_siblings`, default 5, other transactions are open). Phased drain of 10,000 jobs, pool 12; the setting was changed on the database between folders, run in turn (0, 1000, 0, 1000), 4 folders. Raw data: [1](bench/runs/20261222T051444Z-ae0dff90689c-pgtune-commit-delay-0-1/runs.jsonl), [2](bench/runs/20261222T051534Z-ae0dff90689c-pgtune-commit-delay-1000-1/runs.jsonl), [3](bench/runs/20261222T051646Z-ae0dff90689c-pgtune-commit-delay-0-2/runs.jsonl), [4](bench/runs/20261222T051730Z-ae0dff90689c-pgtune-commit-delay-1000-2/runs.jsonl).
+
+| Workers | Batching | Runs per setting | `commit_delay` 0, jobs/s | `commit_delay` 1000, jobs/s | Change |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10 | none | 6 | 2,682 (2,419–2,806) | 1,380 (1,349–1,487) | 0.51x |
+| 10 | batched | 6 | 2,535 (2,145–2,587) | 1,877 (1,757–2,006) | 0.74x |
+| 32 | none | 6 | 2,840 (2,460–3,004) | 1,697 (1,651–1,753) | 0.60x |
+| 32 | batched | 6 | 3,755 (3,180–4,025) | 2,675 (2,416–2,892) | 0.71x |
+
+### One million jobs, pool of 12
+
+Phased mode: 1,000,000 jobs enqueued in batches, then drained. Pool 12, batching on. Revision `ae0dff90689c`, schema v2, seed 1, 3 repeats in alternating order after a 1000-job warmup. Raw data: [`bench/runs/20261222T051839Z-ae0dff90689c-million`](bench/runs/20261222T051839Z-ae0dff90689c-million/runs.jsonl).
+
+Every run was validated: each job succeeded exactly once with one receipt, with no lease expiries or retries. The last column is the batched 10,000-job drain rate from the `commit_delay` 0 folders above, measured minutes earlier in the same session with the same settings, so the two can be compared.
+
+| Workers | Runs | Enqueue, jobs/s | Drain, jobs/s | Drain time, s | 10,000 jobs, same session, jobs/s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 3 | 57,266 (54,083–57,354) | 2,011 (2,010–2,026) | 497 | 2,535 (2,145–2,587) (0.79x) |
+| 32 | 3 | 57,174 (55,527–60,669) | 3,178 (3,125–3,209) | 315 | 3,755 (3,180–4,025) (0.85x) |
+
 ### Regression check: claim changes against the previous revision
 
 Phased drain of 10,000 jobs, pool of 12. `b1aee847d0fe` (before) and `007429de5088` (after the lost-reply and LISTEN changes) were run in turn, one revision after the other, 10 folders in all. Raw data: [1](bench/runs/20261222T044254Z-b1aee847d0fe-regress-bo-1/runs.jsonl), [2](bench/runs/20261222T044348Z-007429de5088-regress-bn-1/runs.jsonl), [3](bench/runs/20261222T044443Z-b1aee847d0fe-regress-bo-2/runs.jsonl), [4](bench/runs/20261222T044536Z-007429de5088-regress-bn-2/runs.jsonl), [5](bench/runs/20261222T044715Z-b1aee847d0fe-regress1-bo-1/runs.jsonl), [6](bench/runs/20261222T044832Z-007429de5088-regress1-bn-1/runs.jsonl), [7](bench/runs/20261222T044946Z-b1aee847d0fe-regress1-bo-2/runs.jsonl), [8](bench/runs/20261222T045106Z-007429de5088-regress1-bn-2/runs.jsonl), [9](bench/runs/20261222T045219Z-b1aee847d0fe-regress1-bo-3/runs.jsonl), [10](bench/runs/20261222T045328Z-007429de5088-regress1-bn-3/runs.jsonl).
@@ -467,6 +500,53 @@ parity, which is why the 1-worker row has more runs. The VM was about half
 as fast during these runs as during the batching runs (680 against 1,268
 jobs/s at 1 worker), so compare only within the table.
 
+## Wake-up notifications under heavy enqueue load
+
+**The problem.** PostgreSQL makes transactions that sent a `NOTIFY` take
+turns at commit (they queue on one lock while their notifications are added
+to the shared queue). With 8 producers inserting one job per statement, one
+notification per insert cut the enqueue rate from 3,526 to 2,014 jobs/s
+(0.57x, table above).
+
+**The change** (`internal/store/notify.go`). Each process now sends at most
+one enqueue notification per queue every 5 ms. The first enqueue in a window
+carries the `NOTIFY` in its own statement, as before. Later enqueues in the
+same window skip it; once one of them has committed, a single notification is
+scheduled for the end of the window and wakes every idle slot. A woken slot
+keeps claiming until the queue is empty, so a burst only needs the first
+wake-up. A lone enqueue still notifies at once.
+
+**Result.** With the throttle, notifications on and off enqueue at 3,780 and
+3,865 jobs/s (0.98x, within run-to-run variation). End-to-end throughput was
+1,371 against 1,566 jobs/s, but the ranges overlap widely (1,275 to 1,551
+against 1,329 to 1,642) over 5 runs each, so this does not show a clear
+difference. Client CPU was slightly higher with notifications on (4.05 to
+4.37 s against 3.85 to 4.22 s per run); that is a plausible cost of the
+listening connection and wake-ups on a 4-CPU machine, not a proven one. A
+trickle check at 50 jobs/s with 4 workers kept the median queue wait at
+1.1 ms (p95 2.0 ms, 3 runs,
+[raw](bench/runs/20261222T060345Z-a212aee2fb12-trickle-throttle-check/runs.jsonl)),
+as expected: at 50 jobs/s every enqueue falls in a new window.
+
+## PostgreSQL group commit (`commit_delay`)
+
+Since commits were the bottleneck, PostgreSQL's own group commit was the
+obvious setting to try: `commit_delay = 1000` makes each commit wait up to
+1 ms so that others can share its log flush. It made every configuration
+slower, by 0.51x to 0.74x (table above). On this machine a log flush takes
+about 43 µs (`pg_test_fsync`, above), so a 1 ms wait costs more than the flushes it saves, and RelayQ's own
+batching already groups the writes that matter. The setting was reset after
+the runs. Other settings (`max_wal_size`, `wal_buffers`) were not tried.
+
+## One million jobs
+
+Ten times the largest earlier run, to see whether a bigger table changes
+anything. All 6 runs validated, with no lease expiries or retries. Drain rate
+was 0.79x (10 workers) and 0.85x (32 workers) of the 10,000-job rate measured
+minutes earlier in the same session. The cause was not investigated; larger
+indexes and autovacuum work are the likely candidates, but neither was
+measured. Enqueue in batches ran at about 57,000 jobs/s.
+
 ### Note on "dirty tree"
 
 `meta.json` for all four recorded runs says `dirty: true`. The runs were made
@@ -499,14 +579,14 @@ modified files in `dirty_files`, so later runs will not repeat this.
 
 ## Not run
 
-- One million jobs: skipped to keep the session within its time budget. Not
-  extrapolated.
-- Separate database host, other PostgreSQL settings (`max_wal_size`,
-  `wal_buffers`, `commit_delay`).
-- Enqueue throughput with `NOTIFY` under heavy single-row load. PostgreSQL
-  serializes notifications at commit, so very high rates of single-row
-  enqueues may contend there; the batched enqueue sends one notification per
-  statement. Not measured.
+- Separate database host. Everything ran on one VM, so network round trips
+  between workers and PostgreSQL are near zero here; on a real network each
+  statement costs more, and batching likely helps more. Not measured.
+- Other PostgreSQL settings (`max_wal_size`, `wal_buffers`,
+  `synchronous_commit` beyond the one diagnostic run).
+- Producers spread over several processes. The notification throttle is per
+  process, so many producer processes each send their own notifications.
+- More than one million jobs, or a long run with steady traffic over hours.
 
 ## Earlier numbers
 
