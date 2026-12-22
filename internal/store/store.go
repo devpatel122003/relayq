@@ -1,0 +1,225 @@
+// Package store holds every SQL statement RelayQ runs. Callers never build SQL.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "github.com/lib/pq" // PostgreSQL driver
+)
+
+//go:embed migrations/*.sql
+var migrationFS embed.FS
+
+// Store is a connection pool bound to one PostgreSQL schema.
+type Store struct {
+	DB     *sql.DB
+	Schema string
+}
+
+var schemaName = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+
+// ValidSchema reports whether name is a plain lowercase identifier.
+func ValidSchema(name string) bool { return schemaName.MatchString(name) }
+
+// Options configures Open.
+type Options struct {
+	Schema   string // default "relayq"
+	MaxConns int    // default 12
+	// AppName shows up in pg_stat_activity, which the benchmark samples.
+	AppName string
+}
+
+// Open connects with search_path pinned to opts.Schema. It runs no DDL.
+func Open(ctx context.Context, rawURL string, opts Options) (*Store, error) {
+	if rawURL == "" {
+		return nil, errors.New("no database URL: set RELAYQ_DATABASE_URL (DATABASE_URL is ignored on purpose)")
+	}
+	if opts.Schema == "" {
+		opts.Schema = "relayq"
+	}
+	if !ValidSchema(opts.Schema) {
+		return nil, fmt.Errorf("invalid schema name %q", opts.Schema)
+	}
+	if opts.MaxConns <= 0 {
+		opts.MaxConns = 12
+	}
+	if opts.AppName == "" {
+		opts.AppName = "relayq"
+	}
+	dsn, err := withParams(rawURL, map[string]string{
+		"search_path":      opts.Schema,
+		"application_name": opts.AppName,
+		"connect_timeout":  "5",
+	})
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(opts.MaxConns)
+	db.SetMaxIdleConns(opts.MaxConns)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(pctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("connect: %w", err)
+	}
+	return &Store{DB: db, Schema: opts.Schema}, nil
+}
+
+func withParams(raw string, params map[string]string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		return "", errors.New("database URL must be a postgres:// URL")
+	}
+	q := u.Query()
+	for k, v := range params {
+		if k == "connect_timeout" && q.Get(k) != "" {
+			continue
+		}
+		q.Set(k, v)
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+// Close closes the pool.
+func (s *Store) Close() error { return s.DB.Close() }
+
+type migration struct {
+	version int
+	name    string
+	sql     string
+}
+
+func migrations() ([]migration, error) {
+	entries, err := migrationFS.ReadDir("migrations")
+	if err != nil {
+		return nil, err
+	}
+	var out []migration
+	for _, e := range entries {
+		v, err := strconv.Atoi(strings.SplitN(e.Name(), "_", 2)[0])
+		if err != nil {
+			return nil, fmt.Errorf("bad migration name %s", e.Name())
+		}
+		b, err := migrationFS.ReadFile("migrations/" + e.Name())
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, migration{v, e.Name(), string(b)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].version < out[j].version })
+	return out, nil
+}
+
+// LatestVersion is the highest embedded migration version.
+func LatestVersion() int {
+	m, err := migrations()
+	if err != nil || len(m) == 0 {
+		return 0
+	}
+	return m[len(m)-1].version
+}
+
+// Version returns the applied schema version, 0 if none.
+func (s *Store) Version(ctx context.Context) (int, error) {
+	var exists bool
+	if err := s.DB.QueryRowContext(ctx, `select exists(select 1 from pg_tables where schemaname=$1 and tablename='schema_migrations')`, s.Schema).Scan(&exists); err != nil {
+		return 0, err
+	}
+	if !exists {
+		return 0, nil
+	}
+	var v int
+	err := s.DB.QueryRowContext(ctx, `select coalesce(max(version),0) from schema_migrations`).Scan(&v)
+	return v, err
+}
+
+// Migrate applies pending migrations up to target (0 means latest), each in its
+// own transaction under an advisory lock so concurrent callers serialize.
+// It creates the schema if needed and is safe on a database that already has
+// the pre-migration tables, because 0001 uses IF NOT EXISTS.
+func (s *Store) Migrate(ctx context.Context, target int) ([]string, error) {
+	all, err := migrations()
+	if err != nil {
+		return nil, err
+	}
+	if target == 0 {
+		target = all[len(all)-1].version
+	}
+	var applied []string
+	for _, m := range all {
+		if m.version > target {
+			break
+		}
+		did, err := s.applyOne(ctx, m)
+		if err != nil {
+			return applied, fmt.Errorf("migration %s: %w", m.name, err)
+		}
+		if did {
+			applied = append(applied, m.name)
+		}
+	}
+	return applied, nil
+}
+
+func (s *Store) applyOne(ctx context.Context, m migration) (bool, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `select pg_advisory_xact_lock(hashtext('relayq-migrate:' || $1))`, s.Schema); err != nil {
+		return false, err
+	}
+	stmts := []string{
+		`create schema if not exists ` + s.Schema,
+		`create table if not exists schema_migrations(version int primary key, name text not null, applied_at timestamptz not null default now())`,
+	}
+	for _, q := range stmts {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return false, err
+		}
+	}
+	var done bool
+	if err := tx.QueryRowContext(ctx, `select exists(select 1 from schema_migrations where version=$1)`, m.version).Scan(&done); err != nil {
+		return false, err
+	}
+	if done {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `insert into schema_migrations(version,name) values($1,$2)`, m.version, m.name); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// RequireCurrent fails unless the schema is fully migrated, so a worker never
+// runs against a half-upgraded schema.
+func (s *Store) RequireCurrent(ctx context.Context) error {
+	v, err := s.Version(ctx)
+	if err != nil {
+		return err
+	}
+	if want := LatestVersion(); v != want {
+		return fmt.Errorf("schema %q is at version %d, binary expects %d: run `relayq migrate`", s.Schema, v, want)
+	}
+	return nil
+}

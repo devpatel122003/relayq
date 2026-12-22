@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RelayQ operations</title>
+<link rel="stylesheet" href="/ui/app.css">
+<script src="/ui/app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="brand">
+    <h1>RelayQ <span class="muted">operations</span></h1>
+    <p class="muted small" id="meta">Connecting…</p>
+  </div>
+  <div class="controls" role="group" aria-label="Refresh">
+    <button type="button" id="auto" aria-pressed="true">Auto-refresh: on</button>
+    <button type="button" id="refresh">Refresh now</button>
+  </div>
+</header>
+
+<main id="main">
+  <div id="banner" class="banner" role="alert" hidden>
+    <p id="banner-text"></p>
+    <button type="button" id="banner-retry">Retry</button>
+  </div>
+
+  <section aria-labelledby="find-h" class="card">
+    <h2 id="find-h">Find a job</h2>
+    <form id="find" class="find" novalidate>
+      <label for="job-id">Job ID</label>
+      <input id="job-id" name="id" inputmode="numeric" pattern="[0-9]+" autocomplete="off" required aria-describedby="job-id-help">
+      <button type="submit">Show timeline</button>
+      <p id="job-id-help" class="muted small">Shows every attempt, lease event and the receipt for one job.</p>
+    </form>
+    <div id="job" aria-live="polite"></div>
+  </section>
+
+  <section aria-labelledby="queues-h" class="card">
+    <h2 id="queues-h">Queues</h2>
+    <div id="queues"><p class="muted">Loading…</p></div>
+  </section>
+
+  <div class="grid">
+    <section aria-labelledby="retries-h" class="card">
+      <h2 id="retries-h">Retries per finished job</h2>
+      <div id="retries"><p class="muted">Loading…</p></div>
+    </section>
+    <section aria-labelledby="workers-h" class="card">
+      <h2 id="workers-h">Workers</h2>
+      <div id="workers"><p class="muted">Loading…</p></div>
+    </section>
+  </div>
+
+  <section aria-labelledby="dead-h" class="card">
+    <h2 id="dead-h">Dead letters</h2>
+    <div id="dead"><p class="muted">Loading…</p></div>
+  </section>
+</main>
+
+<dialog id="redrive" aria-labelledby="redrive-h">
+  <form id="redrive-form" method="dialog">
+    <h2 id="redrive-h">Redrive job <span id="redrive-id"></span>?</h2>
+    <p>This moves the job from dead back to ready with a fresh attempt budget. The reason is saved in the job's audit trail.</p>
+    <label for="redrive-confirm">Type the job ID to confirm</label>
+    <input id="redrive-confirm" inputmode="numeric" autocomplete="off" required>
+    <label for="redrive-reason">Reason</label>
+    <textarea id="redrive-reason" rows="2" maxlength="500" required></textarea>
+    <p id="redrive-error" class="error" role="alert"></p>
+    <div class="actions">
+      <button type="button" id="redrive-cancel">Keep it dead</button>
+      <button type="submit" id="redrive-submit" class="primary">Redrive</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

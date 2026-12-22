@@ -1,0 +1,448 @@
+package store_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/devpatel122003/relayq/internal/store"
+	"github.com/devpatel122003/relayq/internal/testdb"
+)
+
+var ctx = context.Background()
+
+func enqueue(t *testing.T, s *store.Store, p store.EnqueueParams) store.EnqueueResult {
+	t.Helper()
+	r, err := s.Enqueue(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func claim(t *testing.T, s *store.Store, q string, lease time.Duration) *store.Lease {
+	t.Helper()
+	l, err := s.Claim(ctx, q, store.ClaimOptions{Lease: lease, WorkerID: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func status(t *testing.T, s *store.Store, id int64) store.Job {
+	t.Helper()
+	j, err := s.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
+func TestValidAndResettableSchemaNames(t *testing.T) {
+	for name, want := range map[string]bool{"relayq_test_ab12": true, "relayq_demo": true, "relayq_bench_x1": true,
+		"relayq": false, "public": false, "relayq_testx": false, "relayq_demo_AB": false, "x; drop": false} {
+		if got := store.Resettable(name); got != want {
+			t.Errorf("Resettable(%q)=%v want %v", name, got, want)
+		}
+	}
+	if store.ValidSchema("a-b") || store.ValidSchema("") || !store.ValidSchema("relayq") {
+		t.Error("ValidSchema")
+	}
+}
+
+func TestOccurrences(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	due, next, skipped := store.Occurrences(t0, t0.Add(9500*time.Millisecond), time.Second, store.MissedSkip, 100)
+	if len(due) != 1 || !due[0].Equal(t0.Add(9*time.Second)) || !next.Equal(t0.Add(10*time.Second)) || skipped != 9 {
+		t.Fatal(due, next, skipped)
+	}
+	due, next, _ = store.Occurrences(t0, t0.Add(9500*time.Millisecond), time.Second, store.MissedCatchUp, 4)
+	if len(due) != 4 || !next.Equal(t0.Add(4*time.Second)) {
+		t.Fatal(due, next)
+	}
+	due, next, _ = store.Occurrences(t0, t0.Add(-time.Second), time.Second, store.MissedSkip, 100)
+	if due != nil || !next.Equal(t0) {
+		t.Fatal(due, next)
+	}
+}
+
+// The refusal check must run without destructive SQL: the unmarked database's
+// sentinel row and schemas are compared before and after.
+func TestRefusesUnmarkedDatabase(t *testing.T) {
+	u := os.Getenv("RELAYQ_UNMARKED_DATABASE_URL")
+	if u == "" {
+		testdb.URL(t) // skip or fail consistently with other integration tests
+		t.Skip("set RELAYQ_UNMARKED_DATABASE_URL (scripts/dev-db.sh prints it)")
+	}
+	s, err := store.Open(ctx, u, store.Options{Schema: "relayq_test_refusal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	snapshot := func() (rows, schemas int) {
+		if err := s.DB.QueryRow(`select count(*) from public.relayq_sentinel`).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DB.QueryRow(`select count(*) from pg_namespace`).Scan(&schemas); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	r0, n0 := snapshot()
+	if err := store.CheckDisposable(ctx, s.DB, true); !errors.Is(err, store.ErrNotDisposable) {
+		t.Fatalf("unmarked database accepted: %v", err)
+	}
+	if err := s.ResetSchema(ctx, true); !errors.Is(err, store.ErrNotDisposable) {
+		t.Fatalf("reset on unmarked database: %v", err)
+	}
+	if err := s.DropSchema(ctx, false); !errors.Is(err, store.ErrNotDisposable) {
+		t.Fatalf("drop without opt-in: %v", err)
+	}
+	if r1, n1 := snapshot(); r1 != r0 || n1 != n0 || r1 == 0 {
+		t.Fatalf("state changed: sentinel %d->%d schemas %d->%d", r0, r1, n0, n1)
+	}
+	// A marked database still refuses without opt-in and for non-test schemas.
+	m, err := store.Open(ctx, testdb.URL(t), store.Options{Schema: "relayq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.DropSchema(ctx, true); !errors.Is(err, store.ErrNotDisposable) {
+		t.Fatalf("production schema name accepted: %v", err)
+	}
+	if err := store.CheckDisposable(ctx, m.DB, false); !errors.Is(err, store.ErrNotDisposable) {
+		t.Fatalf("no opt-in accepted: %v", err)
+	}
+}
+
+// Upgrade from the original schema.sql (migration 0001) with live data.
+func TestUpgradeFromBaseline(t *testing.T) {
+	s := testdb.NewAt(t, 4, 1)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.DB.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`insert into jobs(queue,key,payload) values('demo','a','1'),('demo','b','2'),('demo','c','3'),('demo','d','4')`)
+	exec(`update jobs set status='completed', attempts=2 where key='a'`) // old trigger logs history
+	exec(`update jobs set status='dead', attempts=3 where key='b'`)
+	exec(`update jobs set available=now()+interval '1 hour' where key='c'`)
+	exec(`insert into receipts values('demo','a')`)
+	var hist int
+	s.DB.QueryRow(`select count(*) from history`).Scan(&hist)
+	if hist != 2 {
+		t.Fatalf("baseline trigger wrote %d history rows", hist)
+	}
+	applied, err := s.Migrate(ctx, 0)
+	if err != nil || len(applied) != 1 {
+		t.Fatal(applied, err)
+	}
+	if err := s.RequireCurrent(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"a": "succeeded", "b": "dead", "c": "scheduled", "d": "ready"}
+	for k, st := range want {
+		var got string
+		var seq int
+		s.DB.QueryRow(`select status, attempt_seq from jobs where key=$1`, k).Scan(&got, &seq)
+		if got != st {
+			t.Errorf("%s: %s want %s", k, got, st)
+		}
+		if k == "a" && seq != 2 {
+			t.Errorf("attempt_seq not carried over: %d", seq)
+		}
+	}
+	var events int
+	s.DB.QueryRow(`select count(*) from job_events where detail->>'migrated_from'='history'`).Scan(&events)
+	if events != 2 {
+		t.Errorf("history rows migrated: %d", events)
+	}
+	// Migrating again is a no-op.
+	if again, err := s.Migrate(ctx, 0); err != nil || len(again) != 0 {
+		t.Fatal(again, err)
+	}
+	// The upgraded data works with the new protocol.
+	l := claim(t, s, "demo", time.Second)
+	if l.Key != "d" {
+		t.Fatalf("claimed %s", l.Key)
+	}
+	if err := s.Complete(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnqueueIdempotency(t *testing.T) {
+	s := testdb.New(t, 16)
+	p := store.EnqueueParams{Queue: "q", Key: "k", Payload: json.RawMessage(`{"a":1,"b":[1,2]}`)}
+	var wg sync.WaitGroup
+	ids := make(chan int64, 16)
+	created := make(chan bool, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r, err := s.Enqueue(ctx, p)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			ids <- r.ID
+			created <- r.Created
+		}()
+	}
+	wg.Wait()
+	close(ids)
+	close(created)
+	first := int64(0)
+	for id := range ids {
+		if first == 0 {
+			first = id
+		}
+		if id != first {
+			t.Fatalf("concurrent enqueue returned ids %d and %d", first, id)
+		}
+	}
+	n := 0
+	for c := range created {
+		if c {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d calls reported created", n)
+	}
+	// Same JSON, different formatting: still a duplicate.
+	r := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "k", Payload: json.RawMessage(`{"b":[1,2], "a":1}`)})
+	if r.ID != first || r.Created {
+		t.Fatal(r)
+	}
+	if _, err := s.Enqueue(ctx, store.EnqueueParams{Queue: "q", Key: "k", Payload: json.RawMessage(`{"a":2}`)}); !errors.Is(err, store.ErrConflict) {
+		t.Fatal(err)
+	}
+	// Same key on another queue is a different job.
+	if r := enqueue(t, s, store.EnqueueParams{Queue: "other", Key: "k", Payload: json.RawMessage(`1`)}); r.ID == first || !r.Created {
+		t.Fatal(r)
+	}
+}
+
+func TestDelayedJobsWaitUntilDue(t *testing.T) {
+	s := testdb.New(t, 4)
+	r := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "later", Payload: json.RawMessage(`1`), Delay: time.Hour})
+	if r.Status != store.Scheduled {
+		t.Fatal(r)
+	}
+	if _, err := s.Claim(ctx, "q", store.ClaimOptions{Lease: time.Second}); !errors.Is(err, store.ErrNoJob) {
+		t.Fatal(err)
+	}
+	s.DB.Exec(`update jobs set run_at=now() where id=$1`, r.ID)
+	if l := claim(t, s, "q", time.Second); l.ID != r.ID {
+		t.Fatal(l.ID)
+	}
+}
+
+func TestClaimOrderAndFairness(t *testing.T) {
+	s := testdb.New(t, 4)
+	low := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "low", Payload: json.RawMessage(`1`)})
+	time.Sleep(5 * time.Millisecond)
+	high := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "high", Payload: json.RawMessage(`1`), Priority: 5})
+	enqueue(t, s, store.EnqueueParams{Queue: "other", Key: "x", Payload: json.RawMessage(`1`), Priority: 9})
+	if l := claim(t, s, "q", time.Second); l.ID != high.ID {
+		t.Fatal("priority order", l.Key)
+	}
+	s.DB.Exec(`update jobs set status='ready' where id=$1`, high.ID)
+	l, err := s.Claim(ctx, "q", store.ClaimOptions{Lease: time.Second, Fair: true})
+	if err != nil || l.ID != low.ID {
+		t.Fatal("fair claim should take the oldest due job", err)
+	}
+}
+
+func TestLeaseFencing(t *testing.T) {
+	s := testdb.New(t, 4)
+	r := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "k", Payload: json.RawMessage(`1`)})
+	a := claim(t, s, "q", time.Second)
+	if _, err := s.Claim(ctx, "q", store.ClaimOptions{Lease: time.Second}); !errors.Is(err, store.ErrNoJob) {
+		t.Fatal("second claim while leased", err)
+	}
+	if c, err := s.Renew(ctx, a, time.Second); err != nil || c {
+		t.Fatal(c, err)
+	}
+	if err := s.Progress(ctx, a, map[string]int{"done": 1}); err != nil {
+		t.Fatal(err)
+	}
+	s.DB.Exec(`update jobs set lease_expires_at=now()-interval '1 ms' where id=$1`, r.ID)
+	if _, err := s.Renew(ctx, a, time.Second); !errors.Is(err, store.ErrLeaseLost) {
+		t.Fatal("renew after expiry", err)
+	}
+	res, err := s.Reap(ctx, store.ReapParams{RetryBase: time.Millisecond, RetryCap: time.Millisecond})
+	if err != nil || res.Expired != 1 {
+		t.Fatal(res, err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	b := claim(t, s, "q", time.Second)
+	if b.Token == a.Token || b.AttemptSeq != 2 {
+		t.Fatal(b)
+	}
+	if err := s.Complete(ctx, a); !errors.Is(err, store.ErrLeaseLost) {
+		t.Fatal("stale ack accepted", err)
+	}
+	if _, err := s.Fail(ctx, a, store.FailParams{Err: "x"}); !errors.Is(err, store.ErrLeaseLost) {
+		t.Fatal("stale fail accepted", err)
+	}
+	if err := s.Complete(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	tl, err := s.Timeline(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]int{}
+	for _, e := range tl.Events {
+		kinds[e.Kind]++
+	}
+	if kinds["lease_expired"] != 1 || kinds["stale_ack_rejected"] != 2 || kinds["succeeded"] != 1 {
+		t.Fatal(kinds)
+	}
+	if len(tl.Attempts) != 2 || *tl.Attempts[0].Outcome != "expired" || *tl.Attempts[1].Outcome != "succeeded" {
+		t.Fatal(tl.Attempts)
+	}
+}
+
+func TestFailRetryAndCap(t *testing.T) {
+	s := testdb.New(t, 4)
+	r := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "k", Payload: json.RawMessage(`1`), MaxAttempts: 2})
+	l := claim(t, s, "q", time.Second)
+	st, err := s.Fail(ctx, l, store.FailParams{Err: "boom", Delay: time.Hour})
+	if err != nil || st != store.Scheduled {
+		t.Fatal(st, err)
+	}
+	s.DB.Exec(`update jobs set run_at=now() where id=$1`, r.ID)
+	l = claim(t, s, "q", time.Second)
+	if st, err := s.Fail(ctx, l, store.FailParams{Err: "boom"}); err != nil || st != store.Dead {
+		t.Fatal(st, err)
+	}
+	if err := s.Redrive(ctx, r.ID, "test", "fixed"); err != nil {
+		t.Fatal(err)
+	}
+	if j := status(t, s, r.ID); j.Status != store.Ready || j.Attempts != 0 || j.AttemptSeq != 2 || j.RedriveCount != 1 {
+		t.Fatal(j)
+	}
+	if err := s.Redrive(ctx, r.ID, "test", "again"); !errors.Is(err, store.ErrNotDead) {
+		t.Fatal(err)
+	}
+	l = claim(t, s, "q", time.Second)
+	if l.AttemptSeq != 3 {
+		t.Fatal(l.AttemptSeq)
+	}
+	if st, err := s.Fail(ctx, l, store.FailParams{Err: "bad input", Permanent: true}); err != nil || st != store.Dead {
+		t.Fatal(st, err)
+	}
+}
+
+func TestCancel(t *testing.T) {
+	s := testdb.New(t, 4)
+	a := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "a", Payload: json.RawMessage(`1`)})
+	if st, err := s.Cancel(ctx, a.ID); err != nil || st != store.Cancelled {
+		t.Fatal(st, err)
+	}
+	if st, err := s.Cancel(ctx, a.ID); !errors.Is(err, store.ErrFinished) || st != store.Cancelled {
+		t.Fatal(st, err)
+	}
+	if _, err := s.Cancel(ctx, 999999); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal(err)
+	}
+	// Running: the cancel is a request the worker sees on renew.
+	b := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "b", Payload: json.RawMessage(`1`)})
+	l := claim(t, s, "q", time.Second)
+	if st, err := s.Cancel(ctx, b.ID); err != nil || st != store.Running {
+		t.Fatal(st, err)
+	}
+	if c, err := s.Renew(ctx, l, time.Second); err != nil || !c {
+		t.Fatal("renew should report cancel", c, err)
+	}
+	// Completion that wins the race is reported as succeeded.
+	if err := s.Complete(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if j := status(t, s, b.ID); j.Status != store.Succeeded || !j.CancelRequested {
+		t.Fatal(j)
+	}
+	// A failing handler after a cancel request ends cancelled, not retried.
+	c := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "c", Payload: json.RawMessage(`1`)})
+	l = claim(t, s, "q", time.Second)
+	s.Cancel(ctx, c.ID)
+	if st, err := s.Fail(ctx, l, store.FailParams{Err: "context canceled", Delay: time.Second}); err != nil || st != store.Cancelled {
+		t.Fatal(st, err)
+	}
+}
+
+func TestReapBoundedBatches(t *testing.T) {
+	s := testdb.New(t, 4)
+	keys := make([]string, 25)
+	payloads := make([]string, 25)
+	for i := range keys {
+		keys[i] = string(rune('a' + i))
+		payloads[i] = "1"
+	}
+	if _, err := s.EnqueueBatch(ctx, "q", keys, payloads); err != nil {
+		t.Fatal(err)
+	}
+	s.DB.Exec(`update jobs set status='running', attempts=1, attempt_seq=1, lease_token=gen_random_uuid(), lease_expires_at=now()-interval '1 s'`)
+	s.DB.Exec(`insert into job_attempts(job_id,attempt,eligible_at,started_at) select id,1,now(),now() from jobs`)
+	r, err := s.Reap(ctx, store.ReapParams{Batch: 10, MaxRounds: 2})
+	if err != nil || r.Expired != 20 {
+		t.Fatal("first call should stop after 2 rounds of 10", r, err)
+	}
+	r, err = s.Reap(ctx, store.ReapParams{Batch: 10, MaxRounds: 2})
+	if err != nil || r.Expired != 5 {
+		t.Fatal(r, err)
+	}
+}
+
+func TestSchedulesMissedRunsAndRacingSchedulers(t *testing.T) {
+	s := testdb.New(t, 8)
+	var now time.Time
+	s.DB.QueryRow(`select date_trunc('second', now())`).Scan(&now)
+	start := now.Add(-10 * time.Second)
+	for _, sc := range []store.Schedule{
+		{Name: "skip", Queue: "cron", Payload: json.RawMessage(`{"s":1}`), Interval: time.Second, NextRunAt: start, MissedPolicy: store.MissedSkip},
+		{Name: "catch", Queue: "cron", Payload: json.RawMessage(`{"s":2}`), Interval: time.Second, NextRunAt: start, MissedPolicy: store.MissedCatchUp, MaxCatchUp: 5},
+	} {
+		if err := s.UpsertSchedule(ctx, sc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Two schedulers race; locking plus occurrence keys keep one job per occurrence.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); s.RunSchedules(ctx, 10) }()
+	}
+	wg.Wait()
+	count := func(name string) int {
+		var n int
+		s.DB.QueryRow(`select count(*) from jobs where schedule_name=$1`, name).Scan(&n)
+		return n
+	}
+	if n := count("skip"); n != 1 {
+		t.Fatalf("skip policy enqueued %d", n)
+	}
+	if n := count("catch"); n != 5 && n != 10 {
+		// 5 per tick; racing schedulers that run after the first commit may take
+		// the next 5 too. Either way no occurrence repeats.
+		t.Fatalf("catch_up enqueued %d", n)
+	}
+	var dupes int
+	s.DB.QueryRow(`select count(*) from (select key from jobs group by queue,key having count(*)>1) d`).Scan(&dupes)
+	if dupes != 0 {
+		t.Fatal("duplicate occurrence")
+	}
+	sc, _ := s.GetSchedule(ctx, "skip")
+	if !sc.NextRunAt.After(now) {
+		t.Fatalf("skip next_run_at %v not after now %v", sc.NextRunAt, now)
+	}
+}
