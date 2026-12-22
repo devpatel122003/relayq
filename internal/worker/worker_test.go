@@ -593,7 +593,8 @@ func TestAbandonedHandlerStopsRenewing(t *testing.T) {
 	s := testdb.New(t, 4)
 	id := enqueue(t, s, "stuck", "k", `1`)
 	block := make(chan struct{})
-	defer close(block)
+	var release sync.Once
+	defer release.Do(func() { close(block) })
 	h := map[string]worker.Handler{"stuck": func(ctx context.Context, j *worker.Job) error { <-block; return nil }}
 	c := cfg("stuck")
 	c.Lease = 300 * time.Millisecond
@@ -611,5 +612,14 @@ func TestAbandonedHandlerStopsRenewing(t *testing.T) {
 		var expired bool
 		s.DB.QueryRow(`select lease_expires_at < clock_timestamp() from jobs where id=$1`, id).Scan(&expired)
 		return expired
+	})
+	// Let the abandoned handler return. Its late result must be rejected, and
+	// the test must not end while that goroutine is still writing: a write
+	// racing the schema drop in cleanup deadlocked on CI.
+	release.Do(func() { close(block) })
+	waitFor(t, "late result rejected", 5*time.Second, func() bool {
+		var n int
+		s.DB.QueryRow(`select count(*) from job_events where job_id=$1 and kind='stale_ack_rejected'`, id).Scan(&n)
+		return n == 1
 	})
 }
