@@ -15,18 +15,25 @@ succeeds. Two attempts, one receipt. Real capture, 2026-12-22, local database.*
 <!-- bench-headline:begin -->
 | Measurement | Baseline | Result | Data |
 | --- | ---: | ---: | --- |
+| Batched claims and completions, 100,000 jobs, 10 workers | 4,118 jobs/s | 4,269 jobs/s (1.04x) | [raw](bench/runs/20261222T032305Z-576e83597242-batch-ab-100k/runs.jsonl) |
+| Batched claims and completions, 100,000 jobs, 32 workers | 4,318 jobs/s | 7,354 jobs/s (1.70x) | [raw](bench/runs/20261222T032305Z-576e83597242-batch-ab-100k/runs.jsonl) |
 | 100,000 jobs, phased drain, median jobs/s by worker count | 1 worker: 901 | 4: 2,835, 10: 3,155, 16: 3,335, 32: 3,443 | [raw](bench/runs/20261222T020220Z-22670a7ec980-char-100k/runs.jsonl) |
 | Prepared vs unprepared, 1 worker | 437 jobs/s | 1,133 jobs/s (2.60x) | [raw](bench/runs/20261222T020021Z-22670a7ec980-prepare-ab/runs.jsonl) |
 | Prepared vs unprepared, 10 workers | 1,581 jobs/s | 2,879 jobs/s (1.82x) | [raw](bench/runs/20261222T020021Z-22670a7ec980-prepare-ab/runs.jsonl) |
 
 Local runs on Intel(R) Xeon(R) Processor @ 2.30GHz, 4 logical CPUs, 16473128 kB RAM; go1.27.5; PostgreSQL 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1) on the same machine. Not a production deployment. Method and caveats: [BENCHMARKS.md](BENCHMARKS.md).
 
+Compare numbers within a row, not across rows. Each row's two columns were measured in the same run, alternating; different rows come from different runs, and this cloud VM's speed drifted between them (see [Confounders](BENCHMARKS.md#confounders)).
+
 ![Drain rate vs worker count, 100,000 jobs](docs/bench/throughput-100k.svg)
 ![Queue wait p50 and p95 vs worker count, 1,000 jobs](docs/bench/queue-wait-1k.svg)
 <!-- bench-headline:end -->
 
-Throughput stops growing at about 10 workers on this 4-CPU machine. The
-reasons are in [BENCHMARKS.md](BENCHMARKS.md#why-scaling-flattens).
+Without batching, throughput stopped growing at about 10 to 16 workers on
+this 4-CPU machine, and the samples pointed at commits waiting on the
+write-ahead log ([why](BENCHMARKS.md#why-scaling-flattens)). Batching claims
+and completions across workers took 32 workers from 4,318 to 7,354 jobs/s
+([how, and where it does not help](BENCHMARKS.md#fixing-it-batched-claims-and-completions)).
 
 ## Quick start
 

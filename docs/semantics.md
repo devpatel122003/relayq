@@ -79,6 +79,16 @@ low-priority job behind 30 high-priority ones running at claim 5 with N=5,
 and last without fairness. Workers also rotate across their queues, and
 `--queue-limits` caps in-flight work per queue.
 
+**Batching.** When several slots of one worker process claim at the same time,
+their claims go out as one statement (`limit n` instead of `limit 1`), taking
+the same jobs in the same order that n separate claims would, each with its
+own token and attempt row. If a batch of n crosses k multiples of the fairness
+interval, k of its jobs are taken oldest-first. Completions are batched the
+same way, and each row in a batched completion is fenced by its own token and
+expiry: a stale lease in the batch is rejected and recorded, the others
+commit. Failures, releases and renewals are not batched. See
+[BENCHMARKS.md](../BENCHMARKS.md#fixing-it-batched-claims-and-completions).
+
 ## Leases and heartbeats
 
 A worker renews its lease every `lease × heartbeat-fraction` (default 30 s × 1/3).
@@ -197,7 +207,10 @@ Found in review and not fixed in this branch:
   reply never reaches the worker (connection drops at that moment), the worker
   does not know it holds the job. Nothing breaks: the lease expires, the job is
   reaped and retried, and the attempt counts against `max_attempts`. The cost
-  is one wasted attempt and one lease period of delay.
+  is one wasted attempt and one lease period of delay. With batched claims,
+  one lost reply can strand every job in that batch (at most the worker's
+  concurrency) in the same way. A batch statement that fails outright fails
+  every request in it; those slots back off and claim again.
 - **Drain waits for future work.** `relayq drain` exits when its queues have
   no ready, running *or scheduled* jobs, so a job scheduled for tomorrow keeps
   it running. Use `worker` with a signal for long-lived processes.

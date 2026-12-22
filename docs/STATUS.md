@@ -37,6 +37,7 @@ machine did not have; **not run** = deliberately skipped.
 | 4 | Worker sweep 1–32 at fixed pool, pool sweep, 1k and 100k | pass | `bench/runs/` (4 folders, 115 timed runs) |
 | 4 | One million jobs | not run | time budget; not extrapolated |
 | 4 | Bottleneck found from measurements before changing anything | pass | `BENCHMARKS.md#finding-the-bottleneck-before-changing-anything` |
+| 4 | Commit bottleneck fixed and measured (follow-up) | pass | batched claims and completions; 32 workers 4,318 to 7,354 jobs/s at 100,000 jobs, no gain at 1 to 10 workers; `bench/runs/*-batch-ab-*` (2 folders, 95 timed runs), `BENCHMARKS.md#fixing-it-batched-claims-and-completions` |
 | 5 | Terminal and timeline side by side; throughput and latency charts; why scaling flattens; broker evidence | pass | `README.md`, `docs/media/showcase.png`, `BENCHMARKS.md#why-scaling-flattens` |
 | 6 | Fast and full CI profiles, least privilege, pinned actions, timeouts | partial | fast profile (`go`, `clients`) passes on GitHub Actions for pull request #1 at `ed1cc1c`; full profile (manual dispatch) **not run**; see `RELEASE.md#hosted-ci` |
 | 6 | Run folders with provenance, raw JSONL, validation, generated tables and plots | pass | `bench/runs/*/{meta.json,runs.jsonl,validation.json}`, `scripts/bench_report.py` |
@@ -77,8 +78,7 @@ passed each time, and the cluster was left as found.
 
 ## Next actions
 
-1. Review pull request #1 and decide whether to merge it (CI is green on
-   `ed1cc1c`).
+1. Review pull request #1 and decide whether to merge it.
 2. After a merge, once the workflow passes on `main`, a badge pointing at it
    would have a verified target. Optionally run the full profile from the
    Actions tab (workflow_dispatch, profile `full`).
@@ -88,3 +88,6 @@ passed each time, and the cluster was left as found.
    --repeats 3`, only if disk allows. Disk use per run was not measured;
    check free space first.
 5. Decide on the three known gaps in `docs/semantics.md#known-gaps`.
+6. Next performance step, if wanted: benchmark with handlers that do real
+   work (`--handler-ms 5` and `50`), where batching and worker count behave
+   differently from the zero-work case measured so far.

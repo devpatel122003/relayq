@@ -21,7 +21,7 @@ merged.
 | --- | --- | --- |
 | Format | `gofmt -l .` | no files listed |
 | Vet | `go vet ./...` | clean |
-| Unit and integration tests | `RELAYQ_DISPOSABLE=yes RELAYQ_REQUIRE_DB=1 go test -race -count=1 ./...` | 36 passed, 1 skipped (restart test, which needs a restart command), 0 failed |
+| Unit and integration tests | `RELAYQ_DISPOSABLE=yes RELAYQ_REQUIRE_DB=1 go test -race -count=1 ./...` | 42 passed, 1 skipped (restart test, which needs a restart command), 0 failed |
 | Database restart | `sh scripts/restart-test.sh` (own cluster on port 55498, immediate-mode restart mid-run) | `TestSurvivesDatabaseRestart` passed |
 | Python client | `cd clients/python && python3 -m unittest` | 4 passed |
 | TypeScript client | `cd clients/typescript && npm ci && npm test` (tsc strict build, then `node --test`) | 4 passed |
@@ -52,6 +52,23 @@ Checked in headless Chromium at 1440 px and 390 px (`docs/media/ops-desktop.png`
   `TestOperationsPageIsServed` and an assertion in `scripts/capture.mjs`.
 
 Not checked: screen reader output, Windows high-contrast mode.
+
+## Write batching (follow-up)
+
+Added after the first review: claims and completions from different worker
+slots are batched into one statement each. Checked by:
+
+- `TestCompleteManyFencesEachRow` (a stale lease inside a batch is rejected,
+  the rest commit, a replayed batch writes nothing twice). Mutation check:
+  with the token comparison removed from the batch statement, this test
+  failed; restored.
+- `TestClaimNMatchesSeparateClaims`, `TestUnbatchedPathStillWorks`, and three
+  tests of the batching helper (`internal/worker/group_test.go`) under
+  `-race`, 20 repeats each. One of them found a real bug during development:
+  with two batches in flight, two finishing writers could hand off to the
+  same queued request and hang; fixed before commit.
+- The whole worker package 5 more times under `-race` with batching on.
+- Benchmarks from a fresh clone of `576e835`: `BENCHMARKS.md#fixing-it-batched-claims-and-completions`.
 
 ## Hosted CI
 

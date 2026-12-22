@@ -54,7 +54,9 @@ Worker process (`relayq worker --metrics-addr 127.0.0.1:9101`):
 `relayq_claims_total{queue}`, `relayq_attempts_finished_total{queue,outcome}`,
 `relayq_lease_lost_total{queue}`, `relayq_stale_ack_rejected_total{queue}`,
 `relayq_heartbeat_errors_total{queue}`, `relayq_db_errors_total{op}`,
-`relayq_reaped_total`, `relayq_in_flight{queue}`,
+`relayq_reaped_total`, `relayq_write_statements_total{op}` (claim and complete
+statements sent; divide by `relayq_attempts_finished_total` to see how well
+batching works), `relayq_in_flight{queue}`,
 `relayq_queue_wait_seconds{queue}` (histogram), `relayq_handler_seconds{queue}` (histogram).
 
 Job IDs never appear in labels, so the number of series is bounded by queues

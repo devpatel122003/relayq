@@ -18,7 +18,7 @@ from collections import defaultdict
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "bench"
-BLUE, ORANGE = "#257de0", "#f47230"  # validated categorical slots 1 and 2 (light surface)
+BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"  # validated categorical slots 1-3 (light surface)
 INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
 
 
@@ -34,7 +34,7 @@ def load(folder):
 
 def kind(run):
     n = run["name"]
-    for k in ("smoke-1k", "prepare-ab", "pool-sweep-10k", "char-100k"):
+    for k in ("smoke-1k", "prepare-ab", "pool-sweep-10k", "char-100k", "batch-ab-10k", "batch-ab-100k"):
         if n.endswith(k):
             return k
     return "other"
@@ -240,6 +240,33 @@ def section_ab(run):
     return out, g
 
 
+BATCH_LABEL = {"none": "no batching", "complete": "completions batched", "all": "claims and completions batched"}
+
+
+def per_job(rs, field):
+    return stat([{"v": r[field] / r["jobs"]} for r in rs if r.get(field) is not None], "v")
+
+
+def section_batch(run):
+    rs = run["runs"]
+    g = groups(rs, ["workers", "batch"])
+    modes = [m for m in ("none", "complete", "all") if any(k[1] == m for k in g)]
+    ws = sorted({k[0] for k in g})
+    out = [f"### Batched claims and completions, {rs[0]['jobs']:,} jobs, pool of {rs[0]['pool']}", "", provenance(run), "",
+           "| Workers | " + " | ".join(f"{BATCH_LABEL[m]}, jobs/s" for m in modes) + " | All vs none | Claim + complete statements per job (none → all) |",
+           "| ---: | " + " | ".join("---:" for _ in modes) + " | ---: | ---: |"]
+    for w in ws:
+        cells = [fmt(stat(g[(w, m)], "drain_rate")) for m in modes]
+        a, b = stat(g[(w, "none")], "drain_rate"), stat(g[(w, "all")], "drain_rate")
+        sa = stat([{"v": (r["claim_statements"] + r["complete_statements"]) / r["jobs"]} for r in g[(w, "none")]], "v")
+        sb = stat([{"v": (r["claim_statements"] + r["complete_statements"]) / r["jobs"]} for r in g[(w, "all")]], "v")
+        out.append(f"| {w} | " + " | ".join(cells) + f" | {b['median']/a['median']:.2f}x | {sa['median']:.2f} → {sb['median']:.2f} |")
+    out += ["", "The demo handler also writes one receipt per job in its own transaction, so total commits per job are "
+            "the last column plus one. Claim statements include empty polls near the end of a run. "
+            f"Batches in flight at once: {rs[0].get('batch_writers', 'n/a')}."]
+    return out, g, modes, ws
+
+
 def replace_block(path, name, body):
     text = path.read_text()
     begin, end = f"<!-- {name}:begin -->", f"<!-- {name}:end -->"
@@ -310,11 +337,31 @@ def main(folders):
             a, b = stat(g[(w, False)], "drain_rate"), stat(g[(w, True)], "drain_rate")
             headline.append(f"| Prepared vs unprepared, {w} worker{'s' if w > 1 else ''} | {a['median']:,.0f} jobs/s | {b['median']:,.0f} jobs/s "
                             f"({b['median']/a['median']:.2f}x) | [raw]({runs['prepare-ab']['path']}/runs.jsonl) |")
+    for kb, fig in (("batch-ab-10k", "batch-ab-10k.svg"), ("batch-ab-100k", None)):
+        if kb not in runs:
+            continue
+        s, g, modes, ws = section_batch(runs[kb])
+        md += s + [""]
+        colors = {"none": ORANGE, "complete": AQUA, "all": BLUE}
+        if fig:
+            md += [f"![Drain rate with and without batching](docs/bench/{fig})", ""]
+            line_chart(OUT / fig, f"Drain rate with and without write batching ({runs[kb]['runs'][0]['jobs']:,} jobs, pool {runs[kb]['runs'][0]['pool']})",
+                       f"{runs[kb]['meta']['repeats']} repeats per point, alternating order; same machine and revision",
+                       [({"none": "no batching", "complete": "completions", "all": "both batched"}[m], colors[m], [(w,) + tuple(stat(g[(w, m)], 'drain_rate')[f] for f in ('median', 'min', 'max')) for w in ws]) for m in modes],
+                       "workers (log scale)", "jobs per second", ws)
+        for w in ws:
+            a, b = stat(g[(w, "none")], "drain_rate"), stat(g[(w, "all")], "drain_rate")
+            if kb == "batch-ab-100k":
+                headline.insert(sum(1 for h in headline if h.startswith("| Batched")), f"| Batched claims and completions, 100,000 jobs, {w} workers | {a['median']:,.0f} jobs/s | {b['median']:,.0f} jobs/s "
+                                f"({b['median']/a['median']:.2f}x) | [raw]({runs[kb]['path']}/runs.jsonl) |")
     replace_block(ROOT / "BENCHMARKS.md", "generated", "\n".join(md))
     if headline:
         replace_block(ROOT / "README.md", "bench-headline", "\n".join(
             ["| Measurement | Baseline | Result | Data |", "| --- | ---: | ---: | --- |"] + headline +
-            ["", f"Local runs on {hw(any_run['meta'])}. Not a production deployment. Method and caveats: [BENCHMARKS.md](BENCHMARKS.md)."] +
+            ["", f"Local runs on {hw(any_run['meta'])}. Not a production deployment. Method and caveats: [BENCHMARKS.md](BENCHMARKS.md).",
+             "", "Compare numbers within a row, not across rows. Each row's two columns were measured in the same run, alternating; "
+             "different rows come from different runs, and this cloud VM's speed drifted between them "
+             "(see [Confounders](BENCHMARKS.md#confounders))."] +
             ([""] + charts if charts else [])))
     print("wrote", ", ".join(sorted(p.name for p in OUT.glob("*.svg"))))
 

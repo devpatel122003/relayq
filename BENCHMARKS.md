@@ -116,6 +116,33 @@ Revision `22670a7ec980` (dirty tree, see [note](#note-on-dirty-tree)), schema v2
 | 10 | 1,581 (1,449–2,022) | 2,879 (2,624–4,109) | 1.82x |
 
 ![Prepared vs unprepared statements](docs/bench/prepare-ab.svg)
+
+### Batched claims and completions, 10,000 jobs, pool of 12
+
+Revision `576e83597242`, schema v2, seed 1, 5 repeats in alternating order after a 500-job warmup. Raw data: [`bench/runs/20261222T031834Z-576e83597242-batch-ab-10k`](bench/runs/20261222T031834Z-576e83597242-batch-ab-10k/runs.jsonl).
+
+| Workers | no batching, jobs/s | completions batched, jobs/s | claims and completions batched, jobs/s | All vs none | Claim + complete statements per job (none → all) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,255 (1,070–1,434) | 1,264 (1,031–1,427) | 1,268 (1,042–1,441) | 1.01x | 2.00 → 2.00 |
+| 4 | 3,262 (2,631–3,786) | 3,128 (2,577–3,633) | 3,065 (2,712–3,609) | 0.94x | 2.00 → 1.97 |
+| 10 | 4,252 (3,744–5,003) | 3,938 (3,597–4,644) | 4,179 (3,936–4,744) | 0.98x | 2.00 → 1.26 |
+| 16 | 4,548 (4,303–5,139) | 4,721 (4,443–5,248) | 4,954 (4,798–5,576) | 1.09x | 2.00 → 0.92 |
+| 32 | 4,537 (4,432–5,179) | 5,204 (5,105–6,047) | 6,458 (6,287–7,242) | 1.42x | 2.00 → 0.54 |
+
+The demo handler also writes one receipt per job in its own transaction, so total commits per job are the last column plus one. Claim statements include empty polls near the end of a run. Batches in flight at once: 2.
+
+![Drain rate with and without batching](docs/bench/batch-ab-10k.svg)
+
+### Batched claims and completions, 100,000 jobs, pool of 12
+
+Revision `576e83597242`, schema v2, seed 1, 5 repeats in alternating order after a 1000-job warmup. Raw data: [`bench/runs/20261222T032305Z-576e83597242-batch-ab-100k`](bench/runs/20261222T032305Z-576e83597242-batch-ab-100k/runs.jsonl).
+
+| Workers | no batching, jobs/s | claims and completions batched, jobs/s | All vs none | Claim + complete statements per job (none → all) |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | 4,118 (3,506–4,391) | 4,269 (3,726–4,344) | 1.04x | 2.00 → 1.24 |
+| 32 | 4,318 (3,634–4,496) | 7,354 (5,792–7,617) | 1.70x | 2.00 → 0.55 |
+
+The demo handler also writes one receipt per job in its own transaction, so total commits per job are the last column plus one. Claim statements include empty polls near the end of a run. Batches in flight at once: 2.
 <!-- generated:end -->
 
 ## Finding the bottleneck before changing anything
@@ -194,9 +221,63 @@ broker: fewer commits per job (claim and complete in fewer transactions), a
 database on its own host, and WAL settings. A separate broker would be worth
 its operational cost when sustained load needs more commits per second than
 one PostgreSQL primary can give after those changes, or when consumers need
-fan-out and replay rather than one-time work. None of those alternatives was
-measured here.
+fan-out and replay rather than one-time work. The first of those levers was
+then tried; see the next section. The others were not measured.
 <!-- analysis:end -->
+
+## Fixing it: batched claims and completions
+
+**Checking the diagnosis first.** Before changing code, the same build ran
+10,000 jobs at 10 and 32 workers with `synchronous_commit` alternating on and
+off for the disposable database (3 runs each). Median drain rate rose from
+4,002 to 5,854 jobs/s at 10 workers and from 4,441 to 5,860 at 32. Waiting for
+commits to reach disk was a large part of the cost, so fewer commits per job
+should help. This was an ad hoc diagnostic, not kept as an artifact, and the
+setting was reset afterwards. `synchronous_commit = off` is not the fix: it can
+lose recently acknowledged jobs in a crash.
+
+**The change** (`internal/worker/group.go`, `Store.ClaimN`,
+`Store.CompleteMany`). When a slot needs to claim or complete while other
+slots' statements of that kind are already in flight (2 at once by default),
+it queues its request; when one of those statements finishes, the first queued
+slot sends everything queued so far as one statement. That is group commit,
+the same idea PostgreSQL uses for WAL flushes. There is no timer, so when the
+system is idle a write goes out alone with no added delay. Every row is still
+fenced by its own lease token and expiry; a stale lease in a batch is rejected
+and the rest commit (`TestCompleteManyFencesEachRow`, which fails if the token
+check is removed). The handler's receipt stays its own transaction, because
+that separation is exactly what the crash demo exercises.
+
+**One trap on the way.** The first version made the one-worker case about 20%
+slower. A batch statement takes its size as a parameter (`LIMIT $4`, or an
+array), so PostgreSQL's one-size-fits-all plan for the prepared statement
+assumes several rows, looks more expensive than a plan made for one row, and
+the statement gets re-planned on every call: the same planning cost that
+preparing the statements had removed. Single-job calls now use the original
+fixed-size statements, and the one-worker case matches the unbatched path
+(1,268 against 1,255 jobs/s).
+
+**Result** (tables above, same revision and same run for each comparison):
+
+- 32 workers, 100,000 jobs: 4,318 to 7,354 jobs/s (1.70x), while machine CPU
+  fell from 81% to 71%. Claim and complete statements per job fell from 2.00
+  to 0.55.
+- 16 workers: +9% (10,000 jobs). 1, 4 and 10 workers: no difference beyond
+  run-to-run noise.
+- `LWLock/WALWrite` fell from 32% to 19% of samples at 32 workers and from 26%
+  to 12% at 10 workers. At 10 workers the time saved shows up as backends idle
+  waiting for the next statement (62% of samples, up from 36%): slots now wait
+  their turn in a batch, which cancels the gain at that concurrency.
+- Without batching, throughput stays near 4,500 jobs/s from 16 workers up;
+  with batching it is still climbing at 32. The remaining commit per job is
+  the demo's receipt, which a real handler would replace with its own writes.
+
+Batching is on by default. `NoClaimBatch`, `NoCompleteBatch` and
+`BatchWriters` in `worker.Config` (and `--batch`, `--batch-writers` in the
+benchmark) switch it off or tune it, so the comparison stays reproducible.
+How many batches to allow in flight was chosen from an exploratory sweep (1,
+2, 4 and 8 at 10 and 32 workers, 3 runs each, not kept): 2 was best at 10
+workers and equal to 1 at 32.
 
 ### Note on "dirty tree"
 
@@ -214,6 +295,13 @@ modified files in `dirty_files`, so later runs will not repeat this.
 - The machine is a cloud VM; identical runs varied by up to about 20% (see
   the min to max ranges). That is why every cell reports median and range over
   5 runs and configurations alternate order.
+- The VM's speed also drifted between sessions. The batching runs were made
+  about an hour after the characterization runs, and the unbatched path
+  measured 4,318 jobs/s at 32 workers there against 3,443 in the
+  characterization table. The unbatched statements differ between the two
+  revisions only by an `ORDER BY` over the single returned row, which cannot
+  explain a 25% difference, so most of it is the machine. Compare
+  configurations only within one table.
 - 1,000-job runs last well under a second at high worker counts, so pool
   start-up and the final tail weigh more than in the 10,000 and 100,000-job
   runs. Compare rates within one table, not across tables.
