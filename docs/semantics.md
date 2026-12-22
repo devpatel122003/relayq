@@ -107,6 +107,19 @@ redriven cases with a 5 second poll.
 `TestEnqueueWakesIdleWorker` uses a 5 second poll and expects the job to
 start within 3 seconds; its control run without `LISTEN` must not.
 
+PostgreSQL makes transactions that sent a `NOTIFY` take turns at commit, so
+one notification per single-row enqueue slowed parallel producers down
+(measured in BENCHMARKS.md). Each process therefore sends at most one
+enqueue notification per queue every 5 ms (`Options.NotifyEvery`). An enqueue
+inside that window skips its own notification; once it has committed, one
+notification is scheduled for the end of the window and wakes every idle
+slot. A lone enqueue still notifies at once. If that follow-up notification
+fails to send, the job is still found by the next poll.
+`TestEnqueueInsideNotifyWindowSendsOneLaterNotification` checks that three
+quick enqueues produce exactly one immediate notification and one wake-all at
+the end of the window; `TestBurstInsideNotifyWindowWakesWorkers` checks that a
+burst finishes long before the poll interval.
+
 ## Lost claim replies
 
 A claim can commit and then lose its reply (the connection drops at that

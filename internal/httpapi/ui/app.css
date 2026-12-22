@@ -105,3 +105,13 @@ dialog label { display: block; margin-top: .75rem; font-weight: 600; }
 @media (prefers-reduced-motion: no-preference) {
   button, .bar { transition: border-color .15s, width .3s; }
 }
+
+/* Windows high contrast (forced colors) replaces backgrounds, which would hide
+   the retry bars and the filled timeline dots. Draw them in system colors. */
+@media (forced-colors: active) {
+  .bar { forced-color-adjust: none; background: CanvasText; }
+  .timeline li::before { forced-color-adjust: none; background: Canvas; border-color: CanvasText; }
+  .timeline li.k-bad::before, .timeline li.k-ok::before, .timeline li.k-warn::before { background: CanvasText; border-color: CanvasText; }
+  .badge, .banner, .card, dialog { border: 1px solid CanvasText; }
+  :focus-visible { outline-color: Highlight; }
+}

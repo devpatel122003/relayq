@@ -37,9 +37,11 @@ def kind(run):
     if "-regress" in n:
         return "regress" + n.rsplit("-regress", 1)[1]
     for k in ("trickle-50", "smoke-1k", "prepare-ab", "pool-sweep-10k", "char-100k", "batch-ab-10k", "batch-ab-100k",
-              "handler-5ms", "handler-50ms-low", "handler-50ms-high"):
+              "handler-5ms", "handler-50ms-low", "handler-50ms-high", "enqueue-notify-ab", "enqueue-notify-throttled", "million"):
         if n.endswith(k):
             return k
+    if "-pgtune-commit-delay-" in n:
+        return "pgtune" + n.rsplit("-pgtune", 1)[1]
     return "other"
 
 
@@ -328,6 +330,62 @@ def section_regress(folders):
     return out
 
 
+def section_enqueue(folders):
+    """Single-row enqueues with NOTIFY on and off, per revision."""
+    r0 = folders[0]["runs"][0]
+    out = ["### Cost of wake-up notifications on single-row enqueue", "",
+           f"Concurrent mode: {r0['producers']} producers each insert one job per statement while {r0['workers']} workers drain "
+           f"({r0['jobs']:,} jobs per run, pool {r0['pool']}). Notifications on and off alternate within each folder. "
+           "Enqueue rate = jobs accepted per second of enqueue time; end-to-end = jobs finished per second from the first enqueue. Raw data: "
+           + ", ".join(f"[{f['meta']['revision'][:12]}]({f['path']}/runs.jsonl)" for f in folders) + ".", "",
+           "| Revision | Notifications | Runs | Enqueue, jobs/s | End-to-end, jobs/s |", "| --- | --- | ---: | ---: | ---: |"]
+    res = {}
+    for f in folders:
+        g = groups(f["runs"], ["notify"])
+        rev = f["meta"]["revision"][:12]
+        label = "throttled (one per queue per 5 ms)" if f["name"].endswith("throttled") else "one per enqueue"
+        for nt in (False, True):
+            e, x = stat(g[(nt,)], "enqueue_rate"), stat(g[(nt,)], "e2e_rate")
+            res[(f["name"].endswith("throttled"), nt)] = (e, x)
+            out.append(f"| `{rev}` | {label if nt else 'off'} | {e['n']} | {fmt(e)} | {fmt(x)} |")
+    return out, res
+
+
+def section_commit_delay(folders):
+    """commit_delay 0 vs 1000 us, run in turn (A, B, A, B)."""
+    rs = [dict(r, cd=int(f["name"].split("-commit-delay-")[1].split("-")[0])) for f in folders for r in f["runs"]]
+    g = groups(rs, ["workers", "batch", "cd"])
+    out = ["### PostgreSQL group commit (`commit_delay`)", "",
+           "`commit_delay` makes a committing transaction wait up to that many microseconds so that other commits can share "
+           "one transaction-log flush (it only applies when at least `commit_siblings`, default 5, other transactions are open). "
+           f"Phased drain of {rs[0]['jobs']:,} jobs, pool {rs[0]['pool']}; the setting was changed on the database between folders, run in turn "
+           f"(0, 1000, 0, 1000), {len(folders)} folders. Raw data: "
+           + ", ".join(f"[{i + 1}]({f['path']}/runs.jsonl)" for i, f in enumerate(folders)) + ".", "",
+           "| Workers | Batching | Runs per setting | `commit_delay` 0, jobs/s | `commit_delay` 1000, jobs/s | Change |",
+           "| ---: | --- | ---: | ---: | ---: | ---: |"]
+    for w in sorted({k[0] for k in g}):
+        for b in ("none", "all"):
+            a, c = stat(g[(w, b, 0)], "drain_rate"), stat(g[(w, b, 1000)], "drain_rate")
+            out.append(f"| {w} | {'batched' if b == 'all' else 'none'} | {a['n']} | {fmt(a)} | {fmt(c)} | {c['median']/a['median']:.2f}x |")
+    return out
+
+
+def section_million(run):
+    rs = run["runs"]
+    g = groups(rs, ["workers"])
+    r0 = rs[0]
+    out = [f"### One million jobs", "",
+           f"Phased mode: {r0['jobs']:,} jobs enqueued in batches, then drained. Pool {r0['pool']}, batching on. " + provenance(run), "",
+           "Checks that rates hold once tables and indexes are ten times larger than in the 100,000-job runs. "
+           "Every run was validated: each job succeeded exactly once with one receipt.", "",
+           "| Workers | Runs | Enqueue, jobs/s | Drain, jobs/s (median) | min | max | Drain time, s |", "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for (w,), v in g.items():
+        d = stat(v, "drain_rate")
+        secs = statistics.median(r0["jobs"] / r["drain_rate"] for r in v)
+        out.append(f"| {w} | {d['n']} | {fmt(stat(v, 'enqueue_rate'))} | {fmt(d)} | {d['min']:,.0f} | {d['max']:,.0f} | {secs:,.0f} |")
+    return out
+
+
 def replace_block(path, name, body):
     text = path.read_text()
     begin, end = f"<!-- {name}:begin -->", f"<!-- {name}:end -->"
@@ -447,6 +505,19 @@ def main(folders):
             a, b = stat(g[(w, 250.0, False)], "wait_p50_ms"), stat(g[(w, 250.0, True)], "wait_p50_ms")
             headline.append(f"| Median queue wait, jobs arriving one at a time, {w} workers | {a['median']:,.1f} ms (polling every 250 ms) | {b['median']:,.1f} ms "
                             f"(LISTEN/NOTIFY) | [raw]({t['path']}/runs.jsonl) |")
+    enq = [runs[k] for k in ("enqueue-notify-ab", "enqueue-notify-throttled") if k in runs]
+    if enq:
+        s, res = section_enqueue(enq)
+        md += s + [""]
+        if (True, True) in res:
+            off, on = res[(True, False)][0], res[(True, True)][0]
+            headline.append(f"| Single-row enqueue, {enq[-1]['runs'][0]['producers']} producers, wake-up notifications throttled | {off['median']:,.0f} jobs/s (no notifications) "
+                            f"| {on['median']:,.0f} jobs/s ({on['median']/off['median']:.2f}x) | [raw]({enq[-1]['path']}/runs.jsonl) |")
+    cd = sorted((runs[k] for k in runs if k.startswith("pgtune")), key=lambda f: f["name"])
+    if len(cd) >= 2:
+        md += section_commit_delay(cd) + [""]
+    if "million" in runs:
+        md += section_million(runs["million"]) + [""]
     reg = sorted((runs[k] for k in runs if k.startswith("regress")), key=lambda f: f["name"])
     if len(reg) >= 2:
         md += section_regress(reg) + [""]

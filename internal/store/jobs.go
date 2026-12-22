@@ -97,6 +97,7 @@ func (s *Store) Enqueue(ctx context.Context, p EnqueueParams) (EnqueueResult, er
 		runAt = *p.RunAt
 	}
 	var r EnqueueResult
+	now := s.notify && s.nt.take(p.Queue)
 	// The NOTIFY rides in the same statement, so it is sent only if the insert
 	// commits. Unreferenced CTEs do not run, hence the join on its count.
 	err := s.DB.QueryRowContext(ctx, `
@@ -107,9 +108,12 @@ i as (
   on conflict (queue,key) do nothing
   returning id,status),
 n as (select pg_notify($8, $1) from i where i.status='ready' and $9)
-select id,status from i, (select count(*) from n) z`, p.Queue, p.Key, string(p.Payload), p.Priority, p.MaxAttempts, runAt, p.Delay.Seconds(), s.Schema, s.notify).Scan(&r.ID, &r.Status)
+select id,status from i, (select count(*) from n) z`, p.Queue, p.Key, string(p.Payload), p.Priority, p.MaxAttempts, runAt, p.Delay.Seconds(), s.Schema, now).Scan(&r.ID, &r.Status)
 	if err == nil {
 		r.Created = true
+		if s.notify && !now && r.Status == Ready {
+			s.nt.later(p.Queue)
+		}
 		return r, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -130,13 +134,14 @@ select id,status from i, (select count(*) from n) z`, p.Queue, p.Key, string(p.P
 // EnqueueBatch inserts many jobs in one statement (used by the benchmark).
 // Existing keys are skipped. It returns the IDs it created.
 func (s *Store) EnqueueBatch(ctx context.Context, queue string, keys []string, payloads []string) ([]int64, error) {
+	now := s.notify && s.nt.take(queue+" *")
 	rows, err := s.DB.QueryContext(ctx, `
 with i as (
   insert into jobs(queue,key,payload)
   select $1, k, p::jsonb from unnest($2::text[], $3::text[]) as t(k,p)
   on conflict (queue,key) do nothing returning id),
 n as (select pg_notify($4, $1 || ' *') where $5 and exists(select 1 from i))
-select id from i, (select count(*) from n) z`, queue, pq.Array(keys), pq.Array(payloads), s.Schema, s.notify)
+select id from i, (select count(*) from n) z`, queue, pq.Array(keys), pq.Array(payloads), s.Schema, now)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +154,13 @@ select id from i, (select count(*) from n) z`, queue, pq.Array(keys), pq.Array(p
 		}
 		ids = append(ids, id)
 	}
-	return ids, rows.Err()
+	if err := rows.Err(); err != nil {
+		return ids, err
+	}
+	if s.notify && !now && len(ids) > 0 {
+		s.nt.later(queue + " *")
+	}
+	return ids, nil
 }
 
 // Get loads one job.

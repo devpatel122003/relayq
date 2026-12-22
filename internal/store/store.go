@@ -28,6 +28,7 @@ type Store struct {
 
 	prepare bool
 	notify  bool
+	nt      *notifier
 	dsn     string
 	stmts   sync.Map // query text -> *sql.Stmt
 }
@@ -49,6 +50,10 @@ type Options struct {
 	// NoNotify stops Enqueue and EnqueueBatch from sending a NOTIFY that
 	// wakes listening workers. Only the benchmark sets it, for the A/B.
 	NoNotify bool
+	// NotifyEvery is the shortest gap between two enqueue notifications for
+	// the same queue from this process (default 5ms; negative sends one per
+	// enqueue). See notifier.
+	NotifyEvery time.Duration
 }
 
 // Open connects with search_path pinned to opts.Schema. It runs no DDL.
@@ -89,7 +94,12 @@ func Open(ctx context.Context, rawURL string, opts Options) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("connect: %w", err)
 	}
-	return &Store{DB: db, Schema: opts.Schema, prepare: !opts.NoPrepare, notify: !opts.NoNotify, dsn: dsn}, nil
+	if opts.NotifyEvery == 0 {
+		opts.NotifyEvery = 5 * time.Millisecond
+	}
+	s := &Store{DB: db, Schema: opts.Schema, prepare: !opts.NoPrepare, notify: !opts.NoNotify, dsn: dsn}
+	s.nt = &notifier{every: opts.NotifyEvery, last: map[string]time.Time{}, pending: map[string]bool{}, send: s.sendNotify}
+	return s, nil
 }
 
 // Listen opens one extra connection that LISTENs on the schema's channel.

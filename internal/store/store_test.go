@@ -676,3 +676,50 @@ func TestReleaseClaimsGivesJobsBack(t *testing.T) {
 		t.Fatalf("second release matched %d", n)
 	}
 }
+
+// Inside one notify window only the first enqueue sends a NOTIFY; the rest
+// are covered by one notification at the end of the window, sent after they
+// committed, that wakes every slot.
+func TestEnqueueInsideNotifyWindowSendsOneLaterNotification(t *testing.T) {
+	base := testdb.New(t, 4)
+	s, err := store.Open(ctx, testdb.URL(t), store.Options{Schema: base.Schema, MaxConns: 4, AppName: "relayq-test", NotifyEvery: 400 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	type note struct {
+		queue string
+		many  bool
+		at    time.Time
+	}
+	got := make(chan note, 16)
+	stop, err := base.Listen(func(q string, many bool) { got <- note{q, many, time.Now()} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	time.Sleep(100 * time.Millisecond) // let LISTEN take effect
+	start := time.Now()
+	for i := 0; i < 3; i++ {
+		enqueue(t, s, store.EnqueueParams{Queue: "demo", Key: fmt.Sprint("w", i), Payload: json.RawMessage(`1`)})
+	}
+	var notes []note
+	timeout := time.After(1500 * time.Millisecond)
+	for collecting := true; collecting; {
+		select {
+		case n := <-got:
+			notes = append(notes, n)
+		case <-timeout:
+			collecting = false
+		}
+	}
+	if len(notes) != 2 {
+		t.Fatalf("notifications: %+v, want 2 (one at once, one at window end)", notes)
+	}
+	if notes[0].queue != "demo" || notes[0].many || notes[0].at.Sub(start) > 300*time.Millisecond {
+		t.Fatalf("first notification %+v: want an immediate single wake for demo", notes[0])
+	}
+	if notes[1].queue != "demo" || !notes[1].many || notes[1].at.Sub(start) < 300*time.Millisecond {
+		t.Fatalf("second notification %+v: want a wake-all for demo at the end of the window", notes[1])
+	}
+}

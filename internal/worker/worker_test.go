@@ -432,8 +432,11 @@ func TestRecurringScheduleRunsOncePerOccurrence(t *testing.T) {
 	if err := s.UpsertSchedule(bg, store.Schedule{Name: "tick", Queue: "demo", Payload: json.RawMessage(`{"report":true}`), Interval: time.Second}); err != nil {
 		t.Fatal(err)
 	}
-	// Two worker processes both run the scheduler.
-	ctx, cancel := context.WithTimeout(bg, 2600*time.Millisecond)
+	// Two worker processes both run the scheduler. Each checks about once a
+	// second (with jitter) and occurrences sit on a one-second grid, so a
+	// check can land just before an occurrence is due. 3.6s leaves every
+	// pool at least one check after the second occurrence comes due.
+	ctx, cancel := context.WithTimeout(bg, 3600*time.Millisecond)
 	defer cancel()
 	var wg sync.WaitGroup
 	for i := 0; i < 2; i++ {
@@ -446,7 +449,7 @@ func TestRecurringScheduleRunsOncePerOccurrence(t *testing.T) {
 	wg.Wait()
 	n := count(t, s, `select count(*) from jobs where schedule_name='tick'`)
 	distinct := count(t, s, `select count(distinct key) from jobs where schedule_name='tick'`)
-	if n < 2 || n > 4 || n != distinct {
+	if n < 2 || n > 5 || n != distinct {
 		t.Fatalf("occurrences=%d distinct=%d", n, distinct)
 	}
 	if done := count(t, s, `select count(*) from jobs where schedule_name='tick' and status='succeeded'`); done < 2 {
@@ -735,4 +738,37 @@ func TestDueAndRedrivenJobsWakeIdleWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor("redriven job", dead, func(j store.Job) bool { return j.AttemptSeq == 2 && j.Status == store.Dead })
+}
+
+// Several jobs enqueued inside one notification window: the first carries
+// the NOTIFY, the rest are covered by the window's later notification, so
+// all of them start long before the 5 second poll.
+func TestBurstInsideNotifyWindowWakesWorkers(t *testing.T) {
+	s := testdb.New(t, 6)
+	c := cfg("demo")
+	c.Concurrency = 4
+	c.PollInterval = 5 * time.Second
+	p := pool(t, s, c, demoHandlers())
+	ctx, cancel := context.WithCancel(bg)
+	done := make(chan struct{})
+	go func() { p.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	time.Sleep(500 * time.Millisecond)
+	var ids []int64
+	for i := 0; i < 5; i++ {
+		ids = append(ids, enqueue(t, s, "demo", fmt.Sprint("burst-", i), `{"sleep_ms":200}`))
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for _, id := range ids {
+		for {
+			j, _ := s.Get(bg, id)
+			if j.Status == store.Succeeded {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("job %d not done within 3s: %s", id, j.Status)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 }

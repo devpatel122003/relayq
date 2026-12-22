@@ -21,7 +21,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: test-${{ github.ref }}
+  # A push cancels the previous push's run, but never a manual full run.
+  group: test-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
