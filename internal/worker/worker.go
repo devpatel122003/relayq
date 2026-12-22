@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,7 +74,13 @@ type Config struct {
 	DrainTimeout      time.Duration // default 30s
 	FairnessEvery     int           // every Nth claim ignores priority; default 10, <0 disables
 	Schedules         bool          // run the recurring-schedule loop
-	ExitWhenIdle      bool          // stop once the queues have nothing ready, scheduled or running
+	ExitWhenIdle      bool          // stop once the queues have nothing ready, running or due within IdleHorizon
+	IdleHorizon       time.Duration // with ExitWhenIdle: wait for scheduled jobs due this soon; default RetryCap
+	// NoListen turns off the LISTEN connection that wakes idle slots as soon
+	// as a job is enqueued; slots then find new work only by polling every
+	// PollInterval. Polling stays on either way, for jobs that become due
+	// later (scheduled, retried) and for notifications lost in a reconnect.
+	NoListen bool
 
 	// Claims and completions from different slots are batched into one
 	// statement each while another such statement is in flight (see group.go).
@@ -106,6 +113,10 @@ type Pool struct {
 	abandon  chan struct{} // closed when Run gives up on handlers that ignore cancellation
 	claimG   *group[string, *store.Lease]
 	doneG    *group[*store.Lease, struct{}]
+	wakeups  chan struct{}                                                                  // pending wake-ups, one per idle slot to wake
+	renew    func(context.Context, *store.Lease, time.Duration) (bool, error)               // s.Renew; replaced in tests
+	claimFn  func(q string) (*store.Lease, error)                                           // p.claim; replaced in tests
+	claimN   func(context.Context, string, store.ClaimOptions, int) ([]*store.Lease, error) // s.ClaimN; replaced in tests
 
 	rmu sync.Mutex
 	rng *rand.Rand
@@ -137,6 +148,9 @@ func New(s *store.Store, cfg Config, handlers map[string]Handler) (*Pool, error)
 	if cfg.RetryCap <= 0 {
 		cfg.RetryCap = 5 * time.Minute
 	}
+	if cfg.IdleHorizon <= 0 {
+		cfg.IdleHorizon = cfg.RetryCap
+	}
 	if cfg.DrainTimeout <= 0 {
 		cfg.DrainTimeout = 30 * time.Second
 	}
@@ -163,7 +177,7 @@ func New(s *store.Store, cfg Config, handlers map[string]Handler) (*Pool, error)
 		seed = rand.Uint64()
 	}
 	p := &Pool{cfg: cfg, s: s, handlers: handlers, log: cfg.Logger.With("worker", cfg.ID), m: cfg.Metrics,
-		sems: map[string]chan struct{}{}, abandon: make(chan struct{}), rng: rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))}
+		sems: map[string]chan struct{}{}, abandon: make(chan struct{}), wakeups: make(chan struct{}, max(cfg.Concurrency, 1)), rng: rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))}
 	for q, n := range cfg.QueueLimits {
 		if n > 0 {
 			p.sems[q] = make(chan struct{}, n)
@@ -173,6 +187,9 @@ func New(s *store.Store, cfg Config, handlers map[string]Handler) (*Pool, error)
 		cfg.BatchWriters = 2
 		p.cfg.BatchWriters = 2
 	}
+	p.renew = s.Renew
+	p.claimFn = p.claim
+	p.claimN = s.ClaimN
 	batch := max(cfg.Concurrency, 1)
 	p.claimG = &group[string, *store.Lease]{max: batch, par: cfg.BatchWriters, write: p.claimBatch}
 	p.doneG = &group[*store.Lease, struct{}]{max: batch, par: cfg.BatchWriters, write: p.completeBatch}
@@ -240,6 +257,14 @@ func (p *Pool) Run(ctx context.Context) error {
 		bg.Add(1)
 		go func() { defer bg.Done(); f(bgCtx) }()
 	}
+	if !p.cfg.NoListen {
+		stopListen, err := p.s.Listen(p.wake)
+		if err != nil {
+			p.log.Warn("LISTEN failed; finding new jobs by polling only", "err", err)
+		} else {
+			defer stopListen()
+		}
+	}
 	p.log.Info("worker started", "queues", p.cfg.Queues, "concurrency", p.cfg.Concurrency, "lease", p.cfg.Lease)
 
 	var slots sync.WaitGroup
@@ -292,6 +317,29 @@ func (p *Pool) release(q string) {
 	}
 }
 
+// wake is called by the LISTEN connection when jobs arrive on one of this
+// pool's queues. One new job wakes one idle slot; a batch (or a reconnect,
+// after which notifications may have been missed) wakes every slot. Waking
+// every slot for a single job sent several empty claims per job. Wake-ups
+// wait in a buffer, so one sent while every slot is busy is used by the
+// next slot to go idle instead of being lost.
+func (p *Pool) wake(queue string, many bool) {
+	if queue != "" && !slices.Contains(p.cfg.Queues, queue) {
+		return
+	}
+	n := 1
+	if many {
+		n = cap(p.wakeups)
+	}
+	for range n {
+		select {
+		case p.wakeups <- struct{}{}:
+		default:
+			return // enough are already pending
+		}
+	}
+}
+
 // slot claims and runs one job at a time, rotating across queues.
 func (p *Pool) slot(ctx, hctx context.Context, i int) {
 	n := len(p.cfg.Queues)
@@ -308,7 +356,7 @@ func (p *Pool) slot(ctx, hctx context.Context, i int) {
 				continue
 			}
 			started := time.Now()
-			l, err := p.claim(q)
+			l, err := p.claimFn(q)
 			switch {
 			case errors.Is(err, store.ErrNoJob):
 				p.release(q)
@@ -330,7 +378,13 @@ func (p *Pool) slot(ctx, hctx context.Context, i int) {
 		case failed:
 			sleep(ctx, p.jitter(dbWait, 0.2))
 		case !ran:
-			sleep(ctx, p.jitter(p.cfg.PollInterval, 0.2))
+			t := time.NewTimer(p.jitter(p.cfg.PollInterval, 0.2))
+			select {
+			case <-ctx.Done():
+			case <-p.wakeups:
+			case <-t.C:
+			}
+			t.Stop()
 		}
 	}
 }
@@ -343,10 +397,49 @@ func (p *Pool) claim(q string) (*store.Lease, error) {
 		return p.claimG.do(q)
 	}
 	fair := p.cfg.FairnessEvery > 0 && p.claims.Add(1)%uint64(p.cfg.FairnessEvery) == 0
+	ls, err := p.claimJobs(q, store.ClaimOptions{Lease: p.cfg.Lease, WorkerID: p.cfg.ID, Fair: fair}, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(ls) == 0 {
+		return nil, store.ErrNoJob
+	}
+	return ls[0], nil
+}
+
+// claimJobs runs one claim statement with lease tokens chosen here. If the
+// statement fails, the claim may still have committed with nobody holding
+// the reply, so the tokens are handed back at once with ReleaseClaims;
+// otherwise those jobs would sit idle until their leases expired and would
+// lose an attempt. If the database cannot be reached for that either, lease
+// expiry remains the fallback.
+func (p *Pool) claimJobs(q string, o store.ClaimOptions, n int) ([]*store.Lease, error) {
+	o.Tokens = store.NewTokens(n)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	p.m.Statements.Inc("claim")
-	return p.s.Claim(ctx, q, store.ClaimOptions{Lease: p.cfg.Lease, WorkerID: p.cfg.ID, Fair: fair})
+	ls, err := p.claimN(ctx, q, o, n)
+	cancel()
+	if err != nil {
+		p.releaseClaims(o.Tokens, err)
+	}
+	return ls, err
+}
+
+func (p *Pool) releaseClaims(tokens []string, cause error) {
+	for i, wait := 0, 50*time.Millisecond; i < 3; i, wait = i+1, wait*4 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		n, err := p.s.ReleaseClaims(ctx, tokens, "claim reply lost: "+cause.Error())
+		cancel()
+		if err == nil {
+			if n > 0 {
+				p.m.ClaimsRecovered.Add(float64(n))
+				p.log.Warn("claim committed but its reply was lost; released the jobs", "jobs", n, "err", cause)
+			}
+			return
+		}
+		time.Sleep(wait)
+	}
+	p.log.Warn("could not release a possibly committed claim; its leases will expire", "err", cause)
 }
 
 // claimBatch claims for every queued request with one statement per queue.
@@ -370,23 +463,19 @@ func (p *Pool) claimBatch(batch []*groupReq[string, *store.Lease]) {
 			end := p.claims.Add(uint64(n))
 			fair = int(end/every - (end-uint64(n))/every)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		var got []*store.Lease
 		var err error
 		o := store.ClaimOptions{Lease: p.cfg.Lease, WorkerID: p.cfg.ID}
 		if fair > 0 {
 			o.Fair = true
-			p.m.Statements.Inc("claim")
-			got, err = p.s.ClaimN(ctx, q, o, fair)
+			got, err = p.claimJobs(q, o, fair)
 			o.Fair = false
 		}
 		if err == nil && len(got) < n {
 			var more []*store.Lease
-			p.m.Statements.Inc("claim")
-			more, err = p.s.ClaimN(ctx, q, o, n-len(got))
+			more, err = p.claimJobs(q, o, n-len(got))
 			got = append(got, more...)
 		}
-		cancel()
 		for i, r := range reqs {
 			switch {
 			case i < len(got):
@@ -568,7 +657,7 @@ func (p *Pool) heartbeat(l *store.Lease, claimStarted time.Time, cancel context.
 			return
 		}
 		ctx, c := context.WithTimeout(context.Background(), min(interval, remaining))
-		cancelReq, err := p.s.Renew(ctx, l, p.cfg.Lease)
+		cancelReq, err := p.renew(ctx, l, p.cfg.Lease)
 		c()
 		switch {
 		case err == nil:
@@ -655,7 +744,7 @@ func (p *Pool) idleLoop(ctx context.Context, stop context.CancelFunc) {
 	empty := 0
 	for sleep(ctx, p.cfg.PollInterval) {
 		qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		n, err := p.s.PendingCount(qctx, p.cfg.Queues)
+		n, err := p.s.PendingWithin(qctx, p.cfg.Queues, p.cfg.IdleHorizon)
 		cancel()
 		if err != nil {
 			empty = 0

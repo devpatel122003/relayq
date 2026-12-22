@@ -39,6 +39,9 @@ type Config struct {
 	Prepared  []bool   // prepare hot-path statements (the default in the app)
 	Batch     []string // write batching: all (default in the app), complete, none
 	Writers   []int    // batches in flight at once (worker.Config.BatchWriters)
+	Notify    []bool   // LISTEN/NOTIFY wake-ups on or off
+	Polls     []time.Duration
+	Rate      int // trickle mode: jobs enqueued per second
 	Repeats   int
 	Warmup    int
 	Seed      int64
@@ -61,6 +64,9 @@ type Record struct {
 	Prepared   bool    `json:"prepared"`
 	Batch      string  `json:"batch"`
 	Writers    int     `json:"batch_writers"`
+	Notify     bool    `json:"notify"`
+	PollMS     float64 `json:"poll_ms"`
+	Rate       int     `json:"rate,omitempty"`
 	EnqueueS   float64 `json:"enqueue_s,omitempty"`
 	EnqueueRPS float64 `json:"enqueue_rate,omitempty"`
 	DrainS     float64 `json:"drain_s,omitempty"`
@@ -114,7 +120,10 @@ func Main(ctx context.Context, args []string, stdout io.Writer, log *slog.Logger
 	jobs := fs.Int("jobs", 1000, "jobs per run")
 	workers := fs.String("workers", "1,4,10", "comma-separated worker counts")
 	pools := fs.String("pool", "12", "comma-separated connection pool sizes")
-	modes := fs.String("modes", "phased", "phased (enqueue, then drain) and/or concurrent (end-to-end)")
+	modes := fs.String("modes", "phased", "phased (enqueue, then drain), concurrent (end-to-end) and/or trickle (one job at a time at --rate)")
+	notify := fs.String("notify", "true", "true, false or true,false (LISTEN/NOTIFY wake-ups)")
+	polls := fs.String("poll", "20ms", "comma list of worker poll intervals")
+	rate := fs.Int("rate", 50, "trickle mode: jobs enqueued per second")
 	repeats := fs.Int("repeats", 1, "measured runs per configuration")
 	warmup := fs.Int("warmup", 200, "jobs in one untimed warmup run (0 = none)")
 	seed := fs.Int64("seed", 1, "seed for keys and jitter")
@@ -128,7 +137,7 @@ func Main(ctx context.Context, args []string, stdout io.Writer, log *slog.Logger
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	c := Config{Jobs: *jobs, Repeats: *repeats, Warmup: *warmup, Seed: *seed, HandlerMS: *handlerMS, Timeout: *timeout, Out: *out, Label: *label}
+	c := Config{Jobs: *jobs, Repeats: *repeats, Warmup: *warmup, Seed: *seed, HandlerMS: *handlerMS, Timeout: *timeout, Out: *out, Label: *label, Rate: *rate}
 	var err error
 	if c.Workers, err = ints(*workers); err != nil {
 		return err
@@ -146,6 +155,23 @@ func Main(ctx context.Context, args []string, stdout io.Writer, log *slog.Logger
 	if c.Writers, err = ints(*writers); err != nil {
 		return err
 	}
+	for _, v := range strings.Split(*notify, ",") {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("bad --notify value %q", v)
+		}
+		c.Notify = append(c.Notify, b)
+	}
+	for _, v := range strings.Split(*polls, ",") {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil || d <= 0 {
+			return fmt.Errorf("bad --poll value %q", v)
+		}
+		c.Polls = append(c.Polls, d)
+	}
+	if c.Rate < 1 {
+		return errors.New("--rate must be at least 1")
+	}
 	for _, b := range strings.Split(*batch, ",") {
 		b = strings.TrimSpace(b)
 		if b != "all" && b != "complete" && b != "none" {
@@ -154,7 +180,7 @@ func Main(ctx context.Context, args []string, stdout io.Writer, log *slog.Logger
 		c.Batch = append(c.Batch, b)
 	}
 	for _, m := range strings.Split(*modes, ",") {
-		if m != "phased" && m != "concurrent" {
+		if m != "phased" && m != "concurrent" && m != "trickle" {
 			return fmt.Errorf("unknown mode %q", m)
 		}
 		c.Modes = append(c.Modes, m)
@@ -168,6 +194,8 @@ type cfgKey struct {
 	prepared      bool
 	batch         string
 	writers       int
+	notify        bool
+	poll          time.Duration
 }
 
 // Run executes the benchmark and writes meta.json, runs.jsonl and
@@ -203,7 +231,7 @@ func Run(ctx context.Context, c Config, argv []string, stdout io.Writer, log *sl
 	log.Info("bench", "dir", dir, "jobs", c.Jobs, "workers", c.Workers, "pools", c.Pools, "modes", c.Modes, "repeats", c.Repeats)
 
 	if c.Warmup > 0 {
-		r := one(ctx, url, c, cfgKey{"phased", c.Workers[len(c.Workers)-1], c.Pools[0], c.Prepared[0], c.Batch[0], c.Writers[0]}, c.Warmup, 0, 0, log)
+		r := one(ctx, url, c, cfgKey{"phased", c.Workers[len(c.Workers)-1], c.Pools[0], c.Prepared[0], c.Batch[0], c.Writers[0], c.Notify[0], c.Polls[0]}, c.Warmup, 0, 0, log)
 		log.Info("warmup done (not recorded)", "drain_rate", int(r.DrainRPS), "error", r.Error)
 	}
 	var keys []cfgKey
@@ -216,7 +244,11 @@ func Run(ctx context.Context, c Config, argv []string, stdout io.Writer, log *sl
 							if b == "none" && bw != c.Writers[0] {
 								continue // writers only matter when batching
 							}
-							keys = append(keys, cfgKey{m, w, p, pr, b, bw})
+							for _, nt := range c.Notify {
+								for _, pl := range c.Polls {
+									keys = append(keys, cfgKey{m, w, p, pr, b, bw, nt, pl})
+								}
+							}
 						}
 					}
 				}
@@ -306,7 +338,7 @@ func collectMeta(ctx context.Context, s *store.Store, c Config, argv []string) m
 	return map[string]any{
 		"revision": cmdOut("git", "rev-parse", "HEAD"), "dirty": dirty != "" && dirty != "unknown", "dirty_files": dirty,
 		"schema_version": store.LatestVersion(), "seed": c.Seed, "jobs": c.Jobs, "workers": c.Workers, "pools": c.Pools,
-		"modes": c.Modes, "prepared": c.Prepared, "batch": c.Batch, "batch_writers": c.Writers, "repeats": c.Repeats, "warmup_jobs": c.Warmup, "handler_ms": c.HandlerMS,
+		"modes": c.Modes, "prepared": c.Prepared, "batch": c.Batch, "batch_writers": c.Writers, "notify": c.Notify, "poll": fmt.Sprint(c.Polls), "rate": c.Rate, "repeats": c.Repeats, "warmup_jobs": c.Warmup, "handler_ms": c.HandlerMS,
 		"hardware": map[string]any{"cpu": cpu, "logical_cpus": runtime.NumCPU(), "memory": mem, "os": runtime.GOOS + "/" + runtime.GOARCH},
 		"go":       runtime.Version(), "postgres": pg, "go_sum_sha256": sum, "command": strings.Join(argv, " "),
 		"started_at": time.Now().UTC().Format(time.RFC3339),
@@ -317,6 +349,7 @@ func collectMeta(ctx context.Context, s *store.Store, c Config, argv []string) m
 		"definitions": map[string]string{
 			"phased":     "enqueue all jobs (batched INSERT, 500 per statement), then start workers and time until all succeed",
 			"concurrent": "start workers, then enqueue in batches of 100 as fast as possible; e2e = first enqueue to last success",
+			"trickle":    "start workers, wait 1 s, then enqueue one job at a time at a fixed rate; claim_statements include empty polls",
 			"queue_wait": "job_attempts.started_at - eligible_at (database clock). In phased mode this is time spent in the backlog."},
 	}
 }
@@ -344,13 +377,17 @@ func rusage() float64 {
 }
 
 func one(ctx context.Context, url string, c Config, k cfgKey, n, rep, order int, log *slog.Logger) (r Record) {
-	r = Record{Mode: k.mode, Jobs: n, Workers: k.workers, Pool: k.pool, Prepared: k.prepared, Batch: k.batch, Writers: k.writers, Repeat: rep, OrderIndex: order, HandlerMS: c.HandlerMS, Activity: map[string]int{}}
+	r = Record{Mode: k.mode, Jobs: n, Workers: k.workers, Pool: k.pool, Prepared: k.prepared, Batch: k.batch, Writers: k.writers,
+		Notify: k.notify, PollMS: float64(k.poll) / 1e6, Repeat: rep, OrderIndex: order, HandlerMS: c.HandlerMS, Activity: map[string]int{}}
+	if k.mode == "trickle" {
+		r.Rate = c.Rate
+	}
 	schema := store.RunSchema("bench")
 	r.RunID = schema
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 	app := "relayq-bench-" + schema[len(schema)-6:]
-	s, err := store.Open(ctx, url, store.Options{Schema: schema, MaxConns: k.pool, AppName: app, NoPrepare: !k.prepared})
+	s, err := store.Open(ctx, url, store.Options{Schema: schema, MaxConns: k.pool, AppName: app, NoPrepare: !k.prepared, NoNotify: !k.notify})
 	if err != nil {
 		r.Error = err.Error()
 		return
@@ -378,7 +415,7 @@ func one(ctx context.Context, url string, c Config, k cfgKey, n, rep, order int,
 	}
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	p, err := worker.New(s, worker.Config{Queues: []string{"bench"}, Concurrency: k.workers, Lease: 30 * time.Second,
-		PollInterval: 20 * time.Millisecond, Logger: quiet, Seed: uint64(c.Seed),
+		PollInterval: k.poll, NoListen: !k.notify, Logger: quiet, Seed: uint64(c.Seed),
 		NoClaimBatch: k.batch != "all", NoCompleteBatch: k.batch == "none", BatchWriters: k.writers},
 		map[string]worker.Handler{"bench": demo.Handler(demo.Options{})})
 	if err != nil {
@@ -510,6 +547,47 @@ from pg_stat_activity where application_name = $1 group by 1`, app)
 		r.E2ERPS = float64(n) / r.E2ES
 		r.PoolWaitCount = st1.WaitCount - st0.WaitCount
 		r.PoolWaitMS = float64(st1.WaitDuration-st0.WaitDuration) / 1e6
+	case "trickle":
+		// Low load: one job at a time at a fixed rate, so queue wait shows how
+		// fast an idle worker notices new work, and claim statements show how
+		// much polling costs the database while nothing is due.
+		stop := runPool()
+		time.Sleep(time.Second) // slots have polled once and are idle
+		swg.Add(1)
+		go sampler()
+		claims0 := p.Metrics().Statements.Value("claim")
+		start := time.Now()
+		tick := time.NewTicker(time.Second / time.Duration(c.Rate))
+		var eerr error
+		for i := 0; i < n && eerr == nil; i++ {
+			if i > 0 {
+				<-tick.C
+			}
+			res, err := s.Enqueue(ctx, store.EnqueueParams{Queue: "bench", Key: keys[i], Payload: json.RawMessage(payloads[i])})
+			if err != nil {
+				eerr = err
+				break
+			}
+			amu.Lock()
+			accepted = append(accepted, res.ID)
+			amu.Unlock()
+		}
+		tick.Stop()
+		r.EnqueueS = time.Since(start).Seconds()
+		r.EnqueueRPS = float64(n) / r.EnqueueS
+		err := waitAll()
+		r.E2ES = time.Since(start).Seconds()
+		stopSample()
+		stop()
+		if eerr != nil {
+			err = eerr
+		}
+		if err != nil {
+			r.Error = err.Error()
+		}
+		r.E2ERPS = float64(n) / r.E2ES
+		r.ClaimStmts = int64(p.Metrics().Statements.Value("claim") - claims0)
+		r.CompleteStmts = int64(p.Metrics().Statements.Value("complete"))
 	}
 	swg.Wait()
 	r.ClientCPUS = rusage() - cpu0

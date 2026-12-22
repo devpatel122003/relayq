@@ -300,6 +300,18 @@ func (s *Store) PendingCount(ctx context.Context, queues []string) (int, error) 
 	return n, err
 }
 
+// PendingWithin counts jobs that are ready or running, plus scheduled jobs
+// due within horizon. Jobs scheduled further out are left for a long-lived
+// worker; drain uses this so a job planned for tomorrow does not keep it
+// running.
+func (s *Store) PendingWithin(ctx context.Context, queues []string, horizon time.Duration) (int, error) {
+	var n int
+	err := s.DB.QueryRowContext(ctx, `select count(*) from jobs
+where (status in ('ready','running') or (status='scheduled' and run_at <= clock_timestamp() + $2 * interval '1 millisecond'))
+  and (cardinality($1::text[])=0 or queue=any($1))`, pq.Array(queues), horizon.Milliseconds()).Scan(&n)
+	return n, err
+}
+
 // StatusCounts returns status counts for the given job IDs (all when nil),
 // used to reconcile accepted IDs against final state.
 func (s *Store) StatusCounts(ctx context.Context, ids []int64) (map[string]int, error) {

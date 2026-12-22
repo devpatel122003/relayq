@@ -642,3 +642,59 @@ func TestUnbatchedPathStillWorks(t *testing.T) {
 		t.Fatalf("receipts %d", n)
 	}
 }
+
+// Drain must not wait for a job scheduled far in the future, but must still
+// wait for a retry that is due soon.
+func TestDrainIgnoresJobsScheduledLater(t *testing.T) {
+	s := testdb.New(t, 4)
+	later := enqueue(t, s, "demo", "tomorrow", `{"i":1}`, func(p *store.EnqueueParams) { p.Delay = 24 * time.Hour })
+	soon := enqueue(t, s, "demo", "soon", `{"i":2}`, func(p *store.EnqueueParams) { p.Delay = 1500 * time.Millisecond })
+	c := cfg("demo")
+	c.IdleHorizon = 10 * time.Second
+	start := time.Now()
+	drain(t, s, c, demoHandlers(), 20*time.Second)
+	if took := time.Since(start); took < 1500*time.Millisecond {
+		t.Fatalf("drain exited after %v, before the job due in 1.5s ran", took)
+	}
+	if j, _ := s.Get(bg, soon); j.Status != "succeeded" {
+		t.Fatalf("job due soon: %s", j.Status)
+	}
+	if j, _ := s.Get(bg, later); j.Status != "scheduled" {
+		t.Fatalf("job due tomorrow: %s", j.Status)
+	}
+}
+
+// With LISTEN on, an idle worker picks up a new job right away instead of at
+// its next poll. The poll interval here is 5 seconds; the job must start
+// well before that. With NoListen the same job waits for the poll.
+func TestEnqueueWakesIdleWorker(t *testing.T) {
+	for _, listen := range []bool{true, false} {
+		s := testdb.New(t, 4)
+		c := cfg("demo")
+		c.PollInterval = 5 * time.Second
+		c.NoListen = !listen
+		p := pool(t, s, c, demoHandlers())
+		ctx, cancel := context.WithCancel(bg)
+		done := make(chan struct{})
+		go func() { p.Run(ctx); close(done) }()
+		time.Sleep(500 * time.Millisecond) // every slot has polled once and is asleep
+		id := enqueue(t, s, "demo", "wake", `{"i":1}`)
+		deadline := time.Now().Add(3 * time.Second)
+		var j store.Job
+		for time.Now().Before(deadline) {
+			j, _ = s.Get(bg, id)
+			if j.Status == store.Succeeded {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		<-done
+		if listen && j.Status != store.Succeeded {
+			t.Fatalf("listening worker did not pick up the job within 3s: %s", j.Status)
+		}
+		if !listen && j.Status == store.Succeeded {
+			t.Fatal("control: without LISTEN the job should have waited for the 5s poll")
+		}
+	}
+}

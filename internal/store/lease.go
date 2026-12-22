@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"time"
@@ -29,6 +31,28 @@ type ClaimOptions struct {
 	// Fair ignores priority and takes the oldest due job in the queue. Workers
 	// use it on every Nth claim so low-priority work cannot starve forever.
 	Fair bool
+	// Tokens, if set, are the lease tokens to hand out, one per job, in claim
+	// order (ClaimN needs at least n). Choosing them before the statement is
+	// sent means a caller whose reply is lost still knows which leases it
+	// may hold, and can give them back with ReleaseClaims. When nil, ClaimN
+	// generates them.
+	Tokens []string
+}
+
+// NewTokens returns n random lease tokens (UUID version 4 text).
+func NewTokens(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		var b [16]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			panic(err)
+		}
+		b[6] = b[6]&0x0f | 0x40
+		b[8] = b[8]&0x3f | 0x80
+		h := hex.EncodeToString(b[:])
+		out[i] = h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+	}
+	return out
 }
 
 // Claim atomically takes the next due job in queue: it locks one row with
@@ -59,21 +83,38 @@ func (s *Store) ClaimN(ctx context.Context, queue string, o ClaimOptions, n int)
 	if o.Fair {
 		order = `run_at, id`
 	}
-	limit := `$4`
-	args := []any{queue, o.Lease.Seconds(), o.WorkerID, n}
-	if n == 1 {
-		limit, args = `1`, args[:3]
+	toks := o.Tokens
+	if toks == nil {
+		toks = NewTokens(n)
 	}
-	rows, err := s.hotQuery(ctx, `
+	if len(toks) < n {
+		return nil, errors.New("store: fewer tokens than jobs to claim")
+	}
+	// Each job takes the token at its position in claim order.
+	pick := `
 with c as (
   select id from jobs
   where queue = $1 and status in ('ready','scheduled') and run_at <= now()
-  order by `+order+` limit `+limit+` for update skip locked),
+  order by ` + order + ` limit 1 for update skip locked),
+n as (select id, $4::uuid as tok from c),`
+	args := []any{queue, o.Lease.Seconds(), o.WorkerID, toks[0]}
+	if n > 1 {
+		pick = `
+with c as (
+  select id, priority, run_at from jobs
+  where queue = $1 and status in ('ready','scheduled') and run_at <= now()
+  order by ` + order + ` limit $4 for update skip locked),
+n as (
+  select r.id, t.tok from (select id, row_number() over (order by ` + order + `) as rn from c) r
+  join unnest($5::uuid[]) with ordinality as t(tok, rn) using (rn)),`
+		args = []any{queue, o.Lease.Seconds(), o.WorkerID, n, pq.Array(toks[:n])}
+	}
+	rows, err := s.hotQuery(ctx, pick+`
 u as (
   update jobs j set status='running', attempts=j.attempts+1, attempt_seq=j.attempt_seq+1,
-    lease_token=gen_random_uuid(), lease_expires_at=now()+make_interval(secs => $2),
+    lease_token=n.tok, lease_expires_at=now()+make_interval(secs => $2),
     heartbeat_at=now(), started_at=now(), worker_id=$3, updated_at=now()
-  from c where j.id = c.id
+  from n where j.id = n.id
   returning j.*),
 a as (
   insert into job_attempts(job_id, attempt, worker_id, lease_token, eligible_at, started_at)
@@ -284,6 +325,32 @@ e as (insert into job_events(job_id, attempt, kind, detail)
   select id, attempt_seq, case when status='cancelled' then 'cancelled' else 'released' end, jsonb_build_object('reason',$3::text) from u)
 select id from u`, l.ID, l.Token, reason).Scan(&id)
 	return s.fenced(ctx, l, "release", err)
+}
+
+// ReleaseClaims gives back any running jobs that hold one of tokens, without
+// counting the attempt, and returns how many it released. A worker calls it
+// when a claim statement failed in a way that leaves it unsure whether the
+// claim committed (for example, the connection dropped before the reply
+// arrived). Tokens that were never handed out match nothing, so calling it
+// after a claim that did not commit is harmless. The job keeps its run_at, so
+// it keeps its place in the queue.
+func (s *Store) ReleaseClaims(ctx context.Context, tokens []string, reason string) (int, error) {
+	var n int
+	err := s.DB.QueryRowContext(ctx, `
+with u as (
+  update jobs set status = case when cancel_requested then 'cancelled' else 'ready' end,
+    finished_at = case when cancel_requested then now() end,
+    attempts = greatest(attempts - 1, 0),
+    lease_token=null, lease_expires_at=null, last_error=$2, updated_at=now()
+  where lease_token = any($1::uuid[]) and status='running' and lease_expires_at > clock_timestamp()
+  returning id, attempt_seq, status),
+a as (update job_attempts t set finished_at=clock_timestamp(),
+        outcome = case when u.status='cancelled' then 'cancelled' else 'released' end, error=$2
+      from u where t.job_id=u.id and t.attempt=u.attempt_seq),
+e as (insert into job_events(job_id, attempt, kind, detail)
+  select id, attempt_seq, case when status='cancelled' then 'cancelled' else 'released' end, jsonb_build_object('reason',$2::text) from u)
+select count(*) from u`, pq.Array(tokens), reason).Scan(&n)
+	return n, err
 }
 
 // ReapParams tunes Reap.

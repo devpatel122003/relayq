@@ -577,3 +577,102 @@ func countRows(t *testing.T, s *store.Store, q string, args ...any) int {
 	}
 	return n
 }
+
+// A reset must not take other people's objects with it: an object added to
+// the schema, or a view elsewhere built on RelayQ's tables, stops the drop and
+// leaves everything in place.
+func TestDropSchemaRefusesForeignObjects(t *testing.T) {
+	s := testdb.New(t, 2)
+	jobsLeft := func() bool {
+		var ok bool
+		if err := s.DB.QueryRowContext(ctx, `select exists(select 1 from pg_tables where schemaname=$1 and tablename='jobs')`, s.Schema).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+
+	// 1. A view another user put inside the schema.
+	if _, err := s.DB.ExecContext(ctx, `create view `+s.Schema+`.theirs as select 1 as x`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropSchema(ctx, true); !errors.Is(err, store.ErrForeignObjects) {
+		t.Fatalf("drop with a foreign view inside: %v", err)
+	}
+	if !jobsLeft() {
+		t.Fatal("refused drop still removed tables")
+	}
+	if _, err := s.DB.ExecContext(ctx, `drop view `+s.Schema+`.theirs`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. A view in another schema that reads RelayQ's jobs table.
+	other := store.RunSchema("test")
+	if _, err := s.DB.ExecContext(ctx, `create schema `+other+`; create view `+other+`.report as select id from `+s.Schema+`.jobs`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.DB.ExecContext(context.Background(), `drop schema if exists `+other+` cascade`) })
+	if err := s.DropSchema(ctx, true); !errors.Is(err, store.ErrForeignObjects) {
+		t.Fatalf("drop with a dependent view elsewhere: %v", err)
+	}
+	if !jobsLeft() {
+		t.Fatal("refused drop still removed tables")
+	}
+	if _, err := s.DB.ExecContext(ctx, `drop schema `+other+` cascade`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. With nothing foreign left, the drop succeeds (and is repeatable).
+	if err := s.DropSchema(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if jobsLeft() {
+		t.Fatal("tables still there after drop")
+	}
+	if err := s.DropSchema(ctx, true); err != nil {
+		t.Fatalf("second drop: %v", err)
+	}
+}
+
+// Tokens chosen by the caller go to jobs in claim order, and ReleaseClaims
+// gives back exactly the jobs holding them, without counting the attempt or
+// moving the job to the back of the queue.
+func TestReleaseClaimsGivesJobsBack(t *testing.T) {
+	s := testdb.New(t, 2)
+	low := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "low", Payload: json.RawMessage(`1`)})
+	high := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "high", Payload: json.RawMessage(`2`), Priority: 5})
+	other := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "other", Payload: json.RawMessage(`3`)})
+	before := status(t, s, low.ID).RunAt
+
+	toks := store.NewTokens(2)
+	ls, err := s.ClaimN(ctx, "q", store.ClaimOptions{Lease: time.Minute, WorkerID: "t", Tokens: toks}, 2)
+	if err != nil || len(ls) != 2 {
+		t.Fatalf("claim: %v %d", err, len(ls))
+	}
+	if ls[0].ID != high.ID || ls[0].Token != toks[0] || ls[1].ID != low.ID || ls[1].Token != toks[1] {
+		t.Fatalf("tokens not in claim order: %d=%s %d=%s want %v", ls[0].ID, ls[0].Token, ls[1].ID, ls[1].Token, toks)
+	}
+	keep := claim(t, s, "q", time.Minute) // a lease this caller still holds
+	if keep.ID != other.ID {
+		t.Fatalf("third claim got %d", keep.ID)
+	}
+
+	n, err := s.ReleaseClaims(ctx, append(toks, store.NewTokens(1)...), "claim reply lost")
+	if err != nil || n != 2 {
+		t.Fatalf("released %d, %v", n, err)
+	}
+	for _, id := range []int64{high.ID, low.ID} {
+		j := status(t, s, id)
+		if j.Status != store.Ready || j.Attempts != 0 || j.AttemptSeq != 1 {
+			t.Fatalf("job %d: %s attempts=%d seq=%d", id, j.Status, j.Attempts, j.AttemptSeq)
+		}
+	}
+	if !status(t, s, low.ID).RunAt.Equal(before) {
+		t.Fatal("release moved the job's run_at")
+	}
+	if j := status(t, s, other.ID); j.Status != store.Running {
+		t.Fatalf("unrelated lease touched: %s", j.Status)
+	}
+	if n, _ := s.ReleaseClaims(ctx, toks, "again"); n != 0 {
+		t.Fatalf("second release matched %d", n)
+	}
+}

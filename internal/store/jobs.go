@@ -97,12 +97,17 @@ func (s *Store) Enqueue(ctx context.Context, p EnqueueParams) (EnqueueResult, er
 		runAt = *p.RunAt
 	}
 	var r EnqueueResult
+	// The NOTIFY rides in the same statement, so it is sent only if the insert
+	// commits. Unreferenced CTEs do not run, hence the join on its count.
 	err := s.DB.QueryRowContext(ctx, `
-with t as (select coalesce($6::timestamptz, now() + make_interval(secs => $7)) as run_at)
-insert into jobs(queue,key,payload,priority,max_attempts,run_at,status)
-select $1,$2,$3::jsonb,$4,$5,t.run_at, case when t.run_at > now() then 'scheduled' else 'ready' end from t
-on conflict (queue,key) do nothing
-returning id,status`, p.Queue, p.Key, string(p.Payload), p.Priority, p.MaxAttempts, runAt, p.Delay.Seconds()).Scan(&r.ID, &r.Status)
+with t as (select coalesce($6::timestamptz, now() + make_interval(secs => $7)) as run_at),
+i as (
+  insert into jobs(queue,key,payload,priority,max_attempts,run_at,status)
+  select $1,$2,$3::jsonb,$4,$5,t.run_at, case when t.run_at > now() then 'scheduled' else 'ready' end from t
+  on conflict (queue,key) do nothing
+  returning id,status),
+n as (select pg_notify($8, $1) from i where i.status='ready' and $9)
+select id,status from i, (select count(*) from n) z`, p.Queue, p.Key, string(p.Payload), p.Priority, p.MaxAttempts, runAt, p.Delay.Seconds(), s.Schema, s.notify).Scan(&r.ID, &r.Status)
 	if err == nil {
 		r.Created = true
 		return r, nil
@@ -125,9 +130,13 @@ returning id,status`, p.Queue, p.Key, string(p.Payload), p.Priority, p.MaxAttemp
 // EnqueueBatch inserts many jobs in one statement (used by the benchmark).
 // Existing keys are skipped. It returns the IDs it created.
 func (s *Store) EnqueueBatch(ctx context.Context, queue string, keys []string, payloads []string) ([]int64, error) {
-	rows, err := s.DB.QueryContext(ctx, `insert into jobs(queue,key,payload)
-select $1, k, p::jsonb from unnest($2::text[], $3::text[]) as t(k,p)
-on conflict (queue,key) do nothing returning id`, queue, pq.Array(keys), pq.Array(payloads))
+	rows, err := s.DB.QueryContext(ctx, `
+with i as (
+  insert into jobs(queue,key,payload)
+  select $1, k, p::jsonb from unnest($2::text[], $3::text[]) as t(k,p)
+  on conflict (queue,key) do nothing returning id),
+n as (select pg_notify($4, $1 || ' *') where $5 and exists(select 1 from i))
+select id from i, (select count(*) from n) z`, queue, pq.Array(keys), pq.Array(payloads), s.Schema, s.notify)
 	if err != nil {
 		return nil, err
 	}

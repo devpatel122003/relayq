@@ -228,6 +228,7 @@ func cmdWorker(ctx context.Context, args []string, log *slog.Logger, exitWhenIdl
 	drainT := fs.Duration("drain-timeout", 30*time.Second, "graceful shutdown limit")
 	retryBase := fs.Duration("retry-base", time.Second, "retry backoff base")
 	retryCap := fs.Duration("retry-cap", 5*time.Minute, "retry backoff cap")
+	horizon := fs.Duration("idle-horizon", 0, "drain only: also wait for scheduled jobs due within this long (default: --retry-cap)")
 	fair := fs.Int("fairness-every", 10, "every Nth claim ignores priority (-1 disables)")
 	schedules := fs.Bool("schedules", !exitWhenIdle, "run recurring schedules")
 	crash := fs.String("crash", os.Getenv("CRASH"), "demo only: before-receipt or after-receipt (also CRASH=before|after)")
@@ -262,7 +263,7 @@ func cmdWorker(ctx context.Context, args []string, log *slog.Logger, exitWhenIdl
 	}
 	p, err := worker.New(s, worker.Config{Queues: splitList(*queues), Concurrency: *conc, QueueLimits: ql, Lease: *lease,
 		HeartbeatFraction: *hb, DrainTimeout: *drainT, RetryBase: *retryBase, RetryCap: *retryCap, FairnessEvery: *fair,
-		Schedules: *schedules, ExitWhenIdle: exitWhenIdle, Logger: log, Tracer: tracer},
+		Schedules: *schedules, ExitWhenIdle: exitWhenIdle, IdleHorizon: *horizon, Logger: log, Tracer: tracer},
 		map[string]worker.Handler{"*": demo.Handler(demo.Options{Crash: point})})
 	if err != nil {
 		return err

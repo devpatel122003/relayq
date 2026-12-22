@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	_ "github.com/lib/pq" // PostgreSQL driver
+	"github.com/lib/pq" // PostgreSQL driver and LISTEN support
 )
 
 //go:embed migrations/*.sql
@@ -27,6 +27,8 @@ type Store struct {
 	Schema string
 
 	prepare bool
+	notify  bool
+	dsn     string
 	stmts   sync.Map // query text -> *sql.Stmt
 }
 
@@ -44,6 +46,9 @@ type Options struct {
 	// NoPrepare sends hot-path statements unprepared (re-planned on every
 	// call). Only the benchmark sets it, to measure the difference.
 	NoPrepare bool
+	// NoNotify stops Enqueue and EnqueueBatch from sending a NOTIFY that
+	// wakes listening workers. Only the benchmark sets it, for the A/B.
+	NoNotify bool
 }
 
 // Open connects with search_path pinned to opts.Schema. It runs no DDL.
@@ -84,7 +89,34 @@ func Open(ctx context.Context, rawURL string, opts Options) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("connect: %w", err)
 	}
-	return &Store{DB: db, Schema: opts.Schema, prepare: !opts.NoPrepare}, nil
+	return &Store{DB: db, Schema: opts.Schema, prepare: !opts.NoPrepare, notify: !opts.NoNotify, dsn: dsn}, nil
+}
+
+// Listen opens one extra connection that LISTENs on the schema's channel.
+// It calls wake(queue, false) when Enqueue adds a ready job, wake(queue, true)
+// when EnqueueBatch adds several, and wake("", true) after the connection was
+// re-established (notifications may have been missed). The notification is
+// sent in the same transaction as the insert, so it arrives only after the
+// jobs are visible. Call the returned function to stop.
+func (s *Store) Listen(wake func(queue string, many bool)) (stop func(), err error) {
+	l := pq.NewListener(s.dsn, 100*time.Millisecond, 5*time.Second, nil)
+	if err := l.Listen(s.Schema); err != nil {
+		l.Close()
+		return nil, err
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for n := range l.Notify {
+			if n == nil {
+				wake("", true)
+				continue
+			}
+			q, many := strings.CutSuffix(n.Extra, " *")
+			wake(q, many)
+		}
+	}()
+	return func() { l.Close(); <-done }, nil
 }
 
 // stmt returns a prepared statement for a hot-path query. database/sql

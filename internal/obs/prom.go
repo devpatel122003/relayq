@@ -218,35 +218,37 @@ func num(v float64) string {
 
 // WorkerMetrics are the per-process worker series.
 type WorkerMetrics struct {
-	Reg            *Registry
-	Claims         *CounterVec   // queue
-	Finished       *CounterVec   // queue, outcome
-	LeaseLost      *CounterVec   // queue
-	StaleAcks      *CounterVec   // queue
-	HeartbeatFails *CounterVec   // queue
-	DBErrors       *CounterVec   // op
-	Reaped         *CounterVec   // (none)
-	Statements     *CounterVec   // op: claim, complete
-	InFlight       *GaugeVec     // queue
-	QueueWait      *HistogramVec // queue
-	HandlerSeconds *HistogramVec // queue
+	Reg             *Registry
+	Claims          *CounterVec   // queue
+	Finished        *CounterVec   // queue, outcome
+	LeaseLost       *CounterVec   // queue
+	StaleAcks       *CounterVec   // queue
+	HeartbeatFails  *CounterVec   // queue
+	DBErrors        *CounterVec   // op
+	Reaped          *CounterVec   // (none)
+	Statements      *CounterVec   // op: claim, complete
+	ClaimsRecovered *CounterVec   // (none)
+	InFlight        *GaugeVec     // queue
+	QueueWait       *HistogramVec // queue
+	HandlerSeconds  *HistogramVec // queue
 }
 
 // NewWorkerMetrics registers worker metrics on a new registry.
 func NewWorkerMetrics() *WorkerMetrics {
 	r := &Registry{}
 	return &WorkerMetrics{
-		Reg:            r,
-		Claims:         r.NewCounter("relayq_claims_total", "Jobs claimed by this process.", "queue"),
-		Finished:       r.NewCounter("relayq_attempts_finished_total", "Attempts finished by outcome.", "queue", "outcome"),
-		LeaseLost:      r.NewCounter("relayq_lease_lost_total", "Handlers cancelled because the lease was lost.", "queue"),
-		StaleAcks:      r.NewCounter("relayq_stale_ack_rejected_total", "Completion or failure writes rejected by the lease token.", "queue"),
-		HeartbeatFails: r.NewCounter("relayq_heartbeat_errors_total", "Lease renewals that failed with a database error.", "queue"),
-		DBErrors:       r.NewCounter("relayq_db_errors_total", "Database errors seen by the worker loop.", "op"),
-		Reaped:         r.NewCounter("relayq_reaped_total", "Expired leases recovered by this process's reaper."),
-		Statements:     r.NewCounter("relayq_write_statements_total", "Claim and complete statements sent; with batching, one statement covers several jobs.", "op"),
-		InFlight:       r.NewGauge("relayq_in_flight", "Handlers currently running in this process.", "queue"),
-		QueueWait:      r.NewHistogram("relayq_queue_wait_seconds", "Claim time minus due time, by database clock.", DefaultSeconds, "queue"),
-		HandlerSeconds: r.NewHistogram("relayq_handler_seconds", "Handler run time.", DefaultSeconds, "queue"),
+		Reg:             r,
+		Claims:          r.NewCounter("relayq_claims_total", "Jobs claimed by this process.", "queue"),
+		Finished:        r.NewCounter("relayq_attempts_finished_total", "Attempts finished by outcome.", "queue", "outcome"),
+		LeaseLost:       r.NewCounter("relayq_lease_lost_total", "Handlers cancelled because the lease was lost.", "queue"),
+		StaleAcks:       r.NewCounter("relayq_stale_ack_rejected_total", "Completion or failure writes rejected by the lease token.", "queue"),
+		HeartbeatFails:  r.NewCounter("relayq_heartbeat_errors_total", "Lease renewals that failed with a database error.", "queue"),
+		DBErrors:        r.NewCounter("relayq_db_errors_total", "Database errors seen by the worker loop.", "op"),
+		Reaped:          r.NewCounter("relayq_reaped_total", "Expired leases recovered by this process's reaper."),
+		Statements:      r.NewCounter("relayq_write_statements_total", "Claim and complete statements sent; with batching, one statement covers several jobs.", "op"),
+		ClaimsRecovered: r.NewCounter("relayq_claims_recovered_total", "Jobs released right away after a claim failed with its outcome unknown (for example, the reply was lost)."),
+		InFlight:        r.NewGauge("relayq_in_flight", "Handlers currently running in this process.", "queue"),
+		QueueWait:       r.NewHistogram("relayq_queue_wait_seconds", "Claim time minus due time, by database clock.", DefaultSeconds, "queue"),
+		HandlerSeconds:  r.NewHistogram("relayq_handler_seconds", "Handler run time.", DefaultSeconds, "queue"),
 	}
 }
