@@ -35,6 +35,12 @@ write-ahead log ([why](BENCHMARKS.md#why-scaling-flattens)). Batching claims
 and completions across workers took 32 workers from 4,318 to 7,354 jobs/s
 ([how, and where it does not help](BENCHMARKS.md#fixing-it-batched-claims-and-completions)).
 
+With handlers that wait 50 ms per job, 64 workers ran at 1,152 jobs/s, 90% of
+the 1,280 they could reach if the queue cost nothing, and batching made no
+difference. With 5 ms per job the queue becomes the limit around 64 workers,
+where batching raised throughput from 3,134 to 4,235 jobs/s
+([handler-work runs](BENCHMARKS.md#handlers-that-do-work-5-ms-and-50-ms-per-job)).
+
 ## Quick start
 
 Prerequisites: Go 1.27, PostgreSQL 16 (either Docker Compose, or the

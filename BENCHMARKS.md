@@ -143,6 +143,42 @@ Revision `576e83597242`, schema v2, seed 1, 5 repeats in alternating order after
 | 32 | 4,318 (3,634–4,496) | 7,354 (5,792–7,617) | 1.70x | 2.00 → 0.55 |
 
 The demo handler also writes one receipt per job in its own transaction, so total commits per job are the last column plus one. Claim statements include empty polls near the end of a run. Batches in flight at once: 2.
+
+### Handlers that take 5 ms per job, pool of 12
+
+Workers 1, 4, 10, 16, 32, 64, 5,000 jobs per run. Revision `b1aee847d0fe`, schema v2, seed 1, 5 repeats in alternating order after a 500-job warmup. Raw data: [`bench/runs/20261222T033623Z-b1aee847d0fe-handler-5ms`](bench/runs/20261222T033623Z-b1aee847d0fe-handler-5ms/runs.jsonl).
+
+Ceiling = workers × 1000 / 5: the rate if every worker spent all its time inside the handler and none on the queue.
+
+| Workers | Ceiling, jobs/s | No batching, jobs/s | Batched, jobs/s | Share of ceiling (none / batched) | Pool waits per job (none / batched) | Statements per job (none → batched) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 200 | 122 (119–126) | 122 (120–124) | 61% / 61% | 0.00 / 0.00 | 2.00 → 2.00 |
+| 4 | 800 | 506 (499–527) | 508 (497–512) | 63% / 64% | 0.00 / 0.00 | 2.00 → 1.86 |
+| 10 | 2,000 | 1,197 (1,154–1,213) | 1,244 (1,206–1,264) | 60% / 62% | 0.00 / 0.00 | 2.00 → 1.64 |
+| 16 | 3,200 | 1,850 (1,814–1,941) | 1,854 (1,825–2,014) | 58% / 58% | 0.28 / 0.01 | 2.00 → 1.50 |
+| 32 | 6,400 | 3,017 (2,763–3,190) | 2,892 (2,663–3,006) | 47% / 45% | 2.40 / 0.41 | 2.01 → 0.81 |
+| 64 | 12,800 | 3,134 (2,922–3,207) | 4,235 (3,948–4,501) | 24% / 33% | 3.02 / 0.78 | 2.01 → 0.40 |
+
+![Drain rate with 5 ms handlers](docs/bench/handler-5ms.svg)
+
+### Handlers that take 50 ms per job, pool of 12
+
+Workers 1, 4, 500 jobs per run. Revision `b1aee847d0fe`, schema v2, seed 1, 5 repeats in alternating order after a 100-job warmup. Raw data: [`bench/runs/20261222T034638Z-b1aee847d0fe-handler-50ms-low`](bench/runs/20261222T034638Z-b1aee847d0fe-handler-50ms-low/runs.jsonl).
+
+Workers 10, 16, 32, 64, 4,000 jobs per run. Revision `b1aee847d0fe`, schema v2, seed 1, 5 repeats in alternating order after a 500-job warmup. Raw data: [`bench/runs/20261222T035218Z-b1aee847d0fe-handler-50ms-high`](bench/runs/20261222T035218Z-b1aee847d0fe-handler-50ms-high/runs.jsonl).
+
+Ceiling = workers × 1000 / 50: the rate if every worker spent all its time inside the handler and none on the queue.
+
+| Workers | Ceiling, jobs/s | No batching, jobs/s | Batched, jobs/s | Share of ceiling (none / batched) | Pool waits per job (none / batched) | Statements per job (none → batched) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 20 | 19 (18–19) | 18 (18–19) | 93% / 92% | 0.00 / 0.00 | 2.00 → 2.00 |
+| 4 | 80 | 74 (74–75) | 74 (74–74) | 93% / 93% | 0.00 / 0.00 | 2.01 → 1.87 |
+| 10 | 200 | 183 (182–183) | 184 (184–185) | 91% / 92% | 0.00 / 0.00 | 2.00 → 1.56 |
+| 16 | 320 | 292 (289–293) | 294 (291–296) | 91% / 92% | 0.25 / 0.01 | 2.01 → 1.61 |
+| 32 | 640 | 582 (574–587) | 585 (572–590) | 91% / 91% | 0.37 / 0.06 | 2.01 → 1.52 |
+| 64 | 1,280 | 1,152 (1,130–1,158) | 1,126 (1,102–1,144) | 90% / 88% | 0.62 / 0.22 | 2.03 → 1.26 |
+
+![Drain rate with 50 ms handlers](docs/bench/handler-50ms.svg)
 <!-- generated:end -->
 
 ## Finding the bottleneck before changing anything
@@ -279,6 +315,61 @@ How many batches to allow in flight was chosen from an exploratory sweep (1,
 2, 4 and 8 at 10 and 32 workers, 3 runs each, not kept): 2 was best at 10
 workers and equal to 1 at 32.
 
+## Handlers that do work: 5 ms and 50 ms per job
+
+Every number above uses a handler that does almost nothing, which is the
+worst case for the database. These runs give each job a payload that makes
+the demo handler wait 5 or 50 ms (a timer, not CPU work) before writing its
+receipt, then compare the unbatched and batched paths from 1 to 64 workers.
+They come from a fresh clone of `b1aee84`, 5 repeats in alternating order,
+and all three run folders passed validation (every job succeeded exactly
+once, one receipt each). The "ceiling" column is workers × 1000 / handler
+time: the rate if workers spent no time at all on the queue.
+
+**50 ms per job: the queue is not the limit.** Throughput stays at 88 to 93%
+of the ceiling all the way to 64 workers (1,152 jobs/s unbatched, 1,126
+batched, against a ceiling of 1,280). Batching makes no difference here,
+because the database is mostly idle: each worker talks to it a few times per
+50 ms. Adding workers is the right lever, and it keeps working.
+
+**5 ms per job: the queue starts to matter from 32 workers.** Up to 16 workers
+throughput stays near 60% of the ceiling. At 32 it falls to 47% (3,017 jobs/s),
+and at 64 workers the unbatched path barely moves (3,134 jobs/s, 24% of the
+ceiling) while slots queue for the 12 pool connections about 3 times per job.
+Batching lifts 64 workers to 4,235 jobs/s (1.35x) and cuts pool waits to 0.78
+per job, because one statement now serves many slots. At 32 workers it makes
+no difference beyond run-to-run noise (2,892 against 3,017, ranges
+overlapping).
+
+**What this changes about the earlier conclusion.** The zero-work ceiling of
+roughly 4,500 jobs/s unbatched is a limit on how fast the queue can hand out
+and close jobs, not on how much work workers can do. With 50 ms jobs, 64
+workers reach about a quarter of that rate and are nowhere near it. Batching
+only pays off once the combined job rate approaches the zero-work ceiling,
+which with 5 ms jobs happens around 64 workers.
+
+**A fixed cost per job that is only partly explained.** With one worker, a
+5 ms job takes 8.18 ms and a 50 ms job takes 53.57 ms: 3.2 to 3.6 ms per job
+outside the handler. A zero-work job took about 0.9 ms per job in the batching
+runs (an earlier session, so only a rough reference), which leaves about 2.3
+to 2.7 ms that appears only when the handler pauses. Two things were measured:
+
+- The timer itself overshoots a little: a 5 ms Go timer fired after 5.29 ms
+  on average and a 50 ms timer after 50.37 ms on this VM.
+- A database round trip is slower right after the connection has been idle.
+  On one connection, `select 1` took a median of 47 µs back to back, 303 µs
+  after a 5 ms pause and about 525 µs after a 50 ms pause. A small committed
+  insert took about 120 µs back to back, about 800 µs after a 5 ms pause and
+  about 1,180 µs after a 50 ms pause (3 rounds of 2,000 calls, 200 for the
+  50 ms gap; ad hoc script, not kept as an artifact). The receipt insert is
+  the first statement after the handler's pause, so it pays this cost on every
+  job.
+
+Together these account for roughly 1 to 1.5 ms of that extra time. The rest is not
+explained yet. The likely candidates, none of them measured, are CPU power
+states on the VM and the claim and complete commits that follow the receipt
+also running slower than in a hot loop.
+
 ### Note on "dirty tree"
 
 `meta.json` for all four recorded runs says `dirty: true`. The runs were made
@@ -305,9 +396,9 @@ modified files in `dirty_files`, so later runs will not repeat this.
 - 1,000-job runs last well under a second at high worker counts, so pool
   start-up and the final tail weigh more than in the 10,000 and 100,000-job
   runs. Compare rates within one table, not across tables.
-- The handler does almost no work. With real handlers (milliseconds each),
-  more workers help for longer because the database is no longer the
-  bottleneck.
+- Most tables use a handler that does almost no work. The handler-work
+  runs use a timer, which keeps the CPU free; a handler that burns CPU on the
+  same 4 cores would compete with PostgreSQL and scale worse.
 
 ## Not run
 

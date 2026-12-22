@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 400" width="720" height="400" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<title id="t">Drain rate with 5 ms handlers, pool 12</title><desc id="d">5 repeats per point, alternating order; grey line = workers × 1000 / 5</desc>
+<rect width="720" height="400" fill="#ffffff"/>
+<text x="70" y="26" font-size="16" font-weight="600" fill="#191919">Drain rate with 5 ms handlers, pool 12</text>
+<text x="70" y="46" font-size="12" fill="#666666">5 repeats per point, alternating order; grey line = workers × 1000 / 5</text>
+<line x1="70" x2="590" y1="344.0" y2="344.0" stroke="#e6e6e6"/>
+<text x="62" y="348.0" font-size="11" fill="#666666" text-anchor="end">0</text>
+<line x1="70" x2="590" y1="292.0" y2="292.0" stroke="#e6e6e6"/>
+<text x="62" y="296.0" font-size="11" fill="#666666" text-anchor="end">4,000</text>
+<line x1="70" x2="590" y1="240.0" y2="240.0" stroke="#e6e6e6"/>
+<text x="62" y="244.0" font-size="11" fill="#666666" text-anchor="end">8,000</text>
+<line x1="70" x2="590" y1="188.0" y2="188.0" stroke="#e6e6e6"/>
+<text x="62" y="192.0" font-size="11" fill="#666666" text-anchor="end">12,000</text>
+<line x1="70" x2="590" y1="136.0" y2="136.0" stroke="#e6e6e6"/>
+<text x="62" y="140.0" font-size="11" fill="#666666" text-anchor="end">16,000</text>
+<line x1="70" x2="590" y1="84.0" y2="84.0" stroke="#e6e6e6"/>
+<text x="62" y="88.0" font-size="11" fill="#666666" text-anchor="end">20,000</text>
+<text x="70.0" y="362" font-size="11" fill="#666666" text-anchor="middle">1</text>
+<text x="243.3" y="362" font-size="11" fill="#666666" text-anchor="middle">4</text>
+<text x="357.9" y="362" font-size="11" fill="#666666" text-anchor="middle">10</text>
+<text x="416.7" y="362" font-size="11" fill="#666666" text-anchor="middle">16</text>
+<text x="503.3" y="362" font-size="11" fill="#666666" text-anchor="middle">32</text>
+<text x="590.0" y="362" font-size="11" fill="#666666" text-anchor="middle">64</text>
+<line x1="70" x2="590" y1="344" y2="344" stroke="#666666"/>
+<text x="330.0" y="388" font-size="12" fill="#666666" text-anchor="middle">workers (log scale)</text>
+<text transform="translate(16 214.0) rotate(-90)" font-size="12" fill="#666666" text-anchor="middle">jobs per second</text>
+<path d="M70.0,341.4 L243.3,333.6 L357.9,318.0 L416.7,302.4 L503.3,260.8 L590.0,177.6" fill="none" stroke="#666666" stroke-width="2"/>
+<line x1="70.0" x2="70.0" y1="341.4" y2="341.4" stroke="#666666" stroke-width="1.5"/>
+<circle cx="70.0" cy="341.4" r="4" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<line x1="243.3" x2="243.3" y1="333.6" y2="333.6" stroke="#666666" stroke-width="1.5"/>
+<circle cx="243.3" cy="333.6" r="4" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<line x1="357.9" x2="357.9" y1="318.0" y2="318.0" stroke="#666666" stroke-width="1.5"/>
+<circle cx="357.9" cy="318.0" r="4" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<line x1="416.7" x2="416.7" y1="302.4" y2="302.4" stroke="#666666" stroke-width="1.5"/>
+<circle cx="416.7" cy="302.4" r="4" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<line x1="503.3" x2="503.3" y1="260.8" y2="260.8" stroke="#666666" stroke-width="1.5"/>
+<circle cx="503.3" cy="260.8" r="4" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<line x1="590.0" x2="590.0" y1="177.6" y2="177.6" stroke="#666666" stroke-width="1.5"/>
+<circle cx="590.0" cy="177.6" r="4" fill="#666666" stroke="#ffffff" stroke-width="2"/>
+<path d="M70.0,342.4 L243.3,337.4 L357.9,328.4 L416.7,319.9 L503.3,304.8 L590.0,303.3" fill="none" stroke="#f47230" stroke-width="2"/>
+<line x1="70.0" x2="70.0" y1="342.5" y2="342.4" stroke="#f47230" stroke-width="1.5"/>
+<circle cx="70.0" cy="342.4" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<line x1="243.3" x2="243.3" y1="337.5" y2="337.1" stroke="#f47230" stroke-width="1.5"/>
+<circle cx="243.3" cy="337.4" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<line x1="357.9" x2="357.9" y1="329.0" y2="328.2" stroke="#f47230" stroke-width="1.5"/>
+<circle cx="357.9" cy="328.4" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<line x1="416.7" x2="416.7" y1="320.4" y2="318.8" stroke="#f47230" stroke-width="1.5"/>
+<circle cx="416.7" cy="319.9" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<line x1="503.3" x2="503.3" y1="308.1" y2="302.5" stroke="#f47230" stroke-width="1.5"/>
+<circle cx="503.3" cy="304.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<line x1="590.0" x2="590.0" y1="306.0" y2="302.3" stroke="#f47230" stroke-width="1.5"/>
+<circle cx="590.0" cy="303.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<path d="M70.0,342.4 L243.3,337.4 L357.9,327.8 L416.7,319.9 L503.3,306.4 L590.0,288.9" fill="none" stroke="#257de0" stroke-width="2"/>
+<line x1="70.0" x2="70.0" y1="342.4" y2="342.4" stroke="#257de0" stroke-width="1.5"/>
+<circle cx="70.0" cy="342.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<line x1="243.3" x2="243.3" y1="337.5" y2="337.3" stroke="#257de0" stroke-width="1.5"/>
+<circle cx="243.3" cy="337.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<line x1="357.9" x2="357.9" y1="328.3" y2="327.6" stroke="#257de0" stroke-width="1.5"/>
+<circle cx="357.9" cy="327.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<line x1="416.7" x2="416.7" y1="320.3" y2="317.8" stroke="#257de0" stroke-width="1.5"/>
+<circle cx="416.7" cy="319.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<line x1="503.3" x2="503.3" y1="309.4" y2="304.9" stroke="#257de0" stroke-width="1.5"/>
+<circle cx="503.3" cy="306.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<line x1="590.0" x2="590.0" y1="292.7" y2="285.5" stroke="#257de0" stroke-width="1.5"/>
+<circle cx="590.0" cy="288.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="600.0" y="307.3" font-size="12" fill="#191919">no batching</text>
+<text x="600.0" y="292.3" font-size="12" fill="#191919">batched</text>
+<text x="600.0" y="181.6" font-size="12" fill="#191919">ceiling</text>
+<rect x="70" y="63" width="12" height="3" fill="#666666"/>
+<text x="86" y="68" font-size="11" fill="#666666">ceiling</text>
+<rect x="153" y="63" width="12" height="3" fill="#f47230"/>
+<text x="169" y="68" font-size="11" fill="#666666">no batching</text>
+<rect x="264" y="63" width="12" height="3" fill="#257de0"/>
+<text x="280" y="68" font-size="11" fill="#666666">batched</text>
+<text x="70" y="388" font-size="10" fill="#666666">dot = median, whisker = min–max</text>
+</svg>

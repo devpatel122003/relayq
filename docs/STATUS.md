@@ -38,6 +38,7 @@ machine did not have; **not run** = deliberately skipped.
 | 4 | One million jobs | not run | time budget; not extrapolated |
 | 4 | Bottleneck found from measurements before changing anything | pass | `BENCHMARKS.md#finding-the-bottleneck-before-changing-anything` |
 | 4 | Commit bottleneck fixed and measured (follow-up) | pass | batched claims and completions; 32 workers 4,318 to 7,354 jobs/s at 100,000 jobs, no gain at 1 to 10 workers; `bench/runs/*-batch-ab-*` (2 folders, 95 timed runs), `BENCHMARKS.md#fixing-it-batched-claims-and-completions` |
+| 4 | Benchmarks with handler work, 5 ms and 50 ms (follow-up) | pass | 50 ms: 88 to 93% of the no-overhead ceiling up to 64 workers, batching no effect; 5 ms: batching 3,134 to 4,235 jobs/s at 64 workers, no gain at 32; `bench/runs/*-handler-*` (3 folders, all valid), `BENCHMARKS.md#handlers-that-do-work-5-ms-and-50-ms-per-job` |
 | 5 | Terminal and timeline side by side; throughput and latency charts; why scaling flattens; broker evidence | pass | `README.md`, `docs/media/showcase.png`, `BENCHMARKS.md#why-scaling-flattens` |
 | 6 | Fast and full CI profiles, least privilege, pinned actions, timeouts | partial | fast profile (`go`, `clients`) passes on GitHub Actions for pull request #1 at `ed1cc1c`; full profile (manual dispatch) **not run**; see `RELEASE.md#hosted-ci` |
 | 6 | Run folders with provenance, raw JSONL, validation, generated tables and plots | pass | `bench/runs/*/{meta.json,runs.jsonl,validation.json}`, `scripts/bench_report.py` |
@@ -88,6 +89,5 @@ passed each time, and the cluster was left as found.
    --repeats 3`, only if disk allows. Disk use per run was not measured;
    check free space first.
 5. Decide on the three known gaps in `docs/semantics.md#known-gaps`.
-6. Next performance step, if wanted: benchmark with handlers that do real
-   work (`--handler-ms 5` and `50`), where batching and worker count behave
-   differently from the zero-work case measured so far.
+6. Optional: explain the remaining 1 to 1.5 ms of fixed cost per job with
+   one worker (`BENCHMARKS.md#handlers-that-do-work-5-ms-and-50-ms-per-job`).

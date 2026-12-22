@@ -34,7 +34,8 @@ def load(folder):
 
 def kind(run):
     n = run["name"]
-    for k in ("smoke-1k", "prepare-ab", "pool-sweep-10k", "char-100k", "batch-ab-10k", "batch-ab-100k"):
+    for k in ("smoke-1k", "prepare-ab", "pool-sweep-10k", "char-100k", "batch-ab-10k", "batch-ab-100k",
+              "handler-5ms", "handler-50ms-low", "handler-50ms-high"):
         if n.endswith(k):
             return k
     return "other"
@@ -267,6 +268,30 @@ def section_batch(run):
     return out, g, modes, ws
 
 
+def section_handler(ms, folders):
+    rs = [r for f in folders for r in f["runs"]]
+    g = groups(rs, ["workers", "batch"])
+    ws = sorted({k[0] for k in g})
+    jobs = sorted({r["jobs"] for r in rs})
+    out = [f"### Handlers that take {ms} ms per job, pool of {rs[0]['pool']}", ""]
+    for f in folders:
+        wf = sorted({r["workers"] for r in f["runs"]})
+        out += [f"Workers {', '.join(map(str, wf))}, {f['runs'][0]['jobs']:,} jobs per run. " + provenance(f), ""]
+    out += [f"Ceiling = workers × 1000 / {ms}: the rate if every worker spent all its time inside the handler and none on the queue.", "",
+            "| Workers | Ceiling, jobs/s | No batching, jobs/s | Batched, jobs/s | Share of ceiling (none / batched) | Pool waits per job (none / batched) | Statements per job (none → batched) |",
+            "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for w in ws:
+        ceil = w * 1000 / ms
+        a, b = stat(g[(w, "none")], "drain_rate"), stat(g[(w, "all")], "drain_rate")
+        pa = statistics.median(r["pool_wait_count"] / r["jobs"] for r in g[(w, "none")])
+        pb = statistics.median(r["pool_wait_count"] / r["jobs"] for r in g[(w, "all")])
+        sa = statistics.median((r["claim_statements"] + r["complete_statements"]) / r["jobs"] for r in g[(w, "none")])
+        sb = statistics.median((r["claim_statements"] + r["complete_statements"]) / r["jobs"] for r in g[(w, "all")])
+        out.append(f"| {w} | {ceil:,.0f} | {fmt(a)} | {fmt(b)} | {100*a['median']/ceil:.0f}% / {100*b['median']/ceil:.0f}% "
+                   f"| {pa:.2f} / {pb:.2f} | {sa:.2f} → {sb:.2f} |")
+    return out, g, ws, jobs
+
+
 def replace_block(path, name, body):
     text = path.read_text()
     begin, end = f"<!-- {name}:begin -->", f"<!-- {name}:end -->"
@@ -354,6 +379,19 @@ def main(folders):
             if kb == "batch-ab-100k":
                 headline.insert(sum(1 for h in headline if h.startswith("| Batched")), f"| Batched claims and completions, 100,000 jobs, {w} workers | {a['median']:,.0f} jobs/s | {b['median']:,.0f} jobs/s "
                                 f"({b['median']/a['median']:.2f}x) | [raw]({runs[kb]['path']}/runs.jsonl) |")
+    for ms, keys in ((5, ["handler-5ms"]), (50, ["handler-50ms-low", "handler-50ms-high"])):
+        folders = [runs[k] for k in keys if k in runs]
+        if not folders:
+            continue
+        s, g, ws, jobs = section_handler(ms, folders)
+        fig = f"handler-{ms}ms.svg"
+        md += s + ["", f"![Drain rate with {ms} ms handlers](docs/bench/{fig})", ""]
+        series = [("ceiling", INK2, [(w, w * 1000 / ms, w * 1000 / ms, w * 1000 / ms) for w in ws])]
+        for m, label, color in (("none", "no batching", ORANGE), ("all", "batched", BLUE)):
+            series.append((label, color, [(w,) + tuple(stat(g[(w, m)], 'drain_rate')[f] for f in ('median', 'min', 'max')) for w in ws]))
+        line_chart(OUT / fig, f"Drain rate with {ms} ms handlers, pool {folders[0]['runs'][0]['pool']}",
+                   f"{folders[0]['meta']['repeats']} repeats per point, alternating order; grey line = workers × 1000 / {ms}",
+                   series, "workers (log scale)", "jobs per second", ws)
     replace_block(ROOT / "BENCHMARKS.md", "generated", "\n".join(md))
     if headline:
         replace_block(ROOT / "README.md", "bench-headline", "\n".join(
