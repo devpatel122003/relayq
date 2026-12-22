@@ -1,4 +1,4 @@
-module example.org/relayq
+module github.com/devpatel122003/relayq
 
 go 1.27.5
 

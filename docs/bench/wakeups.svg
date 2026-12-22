@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 360" width="720" height="360" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<title id="t">Queue wait p50 when jobs arrive one at a time (50 jobs/s)</title><desc id="d">5 repeats each. 250 ms, 20 ms: polling only, at that interval. LISTEN: wake-ups plus 250 ms polling</desc>
+<rect width="720" height="360" fill="#ffffff"/>
+<text x="70" y="26" font-size="16" font-weight="600" fill="#191919">Queue wait p50 when jobs arrive one at a time (50 jobs/s)</text>
+<text x="70" y="46" font-size="12" fill="#666666">5 repeats each. 250 ms, 20 ms: polling only, at that interval. LISTEN: wake-ups plus 250 ms polling</text>
+<line x1="70" x2="690" y1="290.0" y2="290.0" stroke="#e6e6e6"/>
+<text x="62" y="294.0" font-size="11" fill="#666666" text-anchor="end">0</text>
+<line x1="70" x2="690" y1="244.8" y2="244.8" stroke="#e6e6e6"/>
+<text x="62" y="248.8" font-size="11" fill="#666666" text-anchor="end">10</text>
+<line x1="70" x2="690" y1="199.6" y2="199.6" stroke="#e6e6e6"/>
+<text x="62" y="203.6" font-size="11" fill="#666666" text-anchor="end">20</text>
+<line x1="70" x2="690" y1="154.4" y2="154.4" stroke="#e6e6e6"/>
+<text x="62" y="158.4" font-size="11" fill="#666666" text-anchor="end">30</text>
+<line x1="70" x2="690" y1="109.2" y2="109.2" stroke="#e6e6e6"/>
+<text x="62" y="113.2" font-size="11" fill="#666666" text-anchor="end">40</text>
+<line x1="70" x2="690" y1="64.0" y2="64.0" stroke="#e6e6e6"/>
+<text x="62" y="68.0" font-size="11" fill="#666666" text-anchor="end">50</text>
+<path d="M138.0,290 V101.6 q0,-4 4,-4 h48.0 q4,0 4,4 V290 Z" fill="#f47230"/>
+<line x1="166.0" x2="166.0" y1="103.6" y2="90.5" stroke="#191919" stroke-width="1.5"/>
+<text x="166.0" y="84.5" font-size="11" fill="#191919" text-anchor="middle">42.6</text>
+<text x="166.0" y="306" font-size="11" fill="#666666" text-anchor="middle">250 ms</text>
+<path d="M196.0,290 V269.7 q0,-4 4,-4 h48.0 q4,0 4,4 V290 Z" fill="#00b894"/>
+<line x1="224.0" x2="224.0" y1="266.6" y2="263.0" stroke="#191919" stroke-width="1.5"/>
+<text x="224.0" y="257.0" font-size="11" fill="#191919" text-anchor="middle">5.4</text>
+<text x="224.0" y="306" font-size="11" fill="#666666" text-anchor="middle">20 ms</text>
+<path d="M254.0,290 V289.6 q0,-4 4,-4 h48.0 q4,0 4,4 V290 Z" fill="#257de0"/>
+<line x1="282.0" x2="282.0" y1="285.7" y2="285.5" stroke="#191919" stroke-width="1.5"/>
+<text x="282.0" y="279.5" font-size="11" fill="#191919" text-anchor="middle">1.0</text>
+<text x="282.0" y="306" font-size="11" fill="#666666" text-anchor="middle">LISTEN</text>
+<text x="225.0" y="326" font-size="12" fill="#191919" text-anchor="middle">4 workers</text>
+<path d="M448.0,290 V243.3 q0,-4 4,-4 h48.0 q4,0 4,4 V290 Z" fill="#f47230"/>
+<line x1="476.0" x2="476.0" y1="241.4" y2="238.2" stroke="#191919" stroke-width="1.5"/>
+<text x="476.0" y="232.2" font-size="11" fill="#191919" text-anchor="middle">11.2</text>
+<text x="476.0" y="306" font-size="11" fill="#666666" text-anchor="middle">250 ms</text>
+<path d="M506.0,290 V285.1 q0,-4 4,-4 h48.0 q4,0 4,4 V290 Z" fill="#00b894"/>
+<line x1="534.0" x2="534.0" y1="281.2" y2="281.0" stroke="#191919" stroke-width="1.5"/>
+<text x="534.0" y="275.0" font-size="11" fill="#191919" text-anchor="middle">2.0</text>
+<text x="534.0" y="306" font-size="11" fill="#666666" text-anchor="middle">20 ms</text>
+<path d="M564.0,290 V289.7 q0,-4 4,-4 h48.0 q4,0 4,4 V290 Z" fill="#257de0"/>
+<line x1="592.0" x2="592.0" y1="285.8" y2="285.6" stroke="#191919" stroke-width="1.5"/>
+<text x="592.0" y="279.6" font-size="11" fill="#191919" text-anchor="middle">1.0</text>
+<text x="592.0" y="306" font-size="11" fill="#666666" text-anchor="middle">LISTEN</text>
+<text x="535.0" y="326" font-size="12" fill="#191919" text-anchor="middle">16 workers</text>
+<line x1="70" x2="690" y1="290" y2="290" stroke="#666666"/>
+<text transform="translate(16 177.0) rotate(-90)" font-size="12" fill="#666666" text-anchor="middle">milliseconds</text>
+<text x="70" y="350" font-size="10" fill="#666666">bar = median, whisker = min–max</text>
+</svg>

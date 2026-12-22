@@ -1,6 +1,16 @@
+# Local PostgreSQL 16 for RelayQ. The init script creates a scoped role
+# (relayq_dev), a database marked disposable (relayq_dev) and an unmarked one
+# with a sentinel row (relayq_dev_unmarked). Local use only.
 services:
   postgres:
     image: postgres:16
     environment:
       POSTGRES_PASSWORD: localdemo
     ports: ["127.0.0.1:55432:5432"]
+    volumes:
+      - ./scripts/compose-init.sql:/docker-entrypoint-initdb.d/relayq.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "relayq_dev"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

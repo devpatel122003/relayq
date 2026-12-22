@@ -1,27 +1,161 @@
-name: Local fixtures
-'on':
-- push
-- pull_request
+name: test
+
+# Fast, deterministic profile on every push and pull request. The full profile
+# (stress, real PostgreSQL restart, 1,000-job benchmark with repeats) runs only
+# on manual dispatch. PostgreSQL runs as a job-local service container; no
+# external services are contacted by the tests.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "fast or full"
+        required: true
+        default: full
+        type: choice
+        options: [fast, full]
+
 permissions:
   contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ADMIN_URL: postgres://postgres:localdemo@127.0.0.1:55432/postgres?sslmode=disable
+  RELAYQ_DISPOSABLE: "yes"
+  RELAYQ_REQUIRE_DB: "1"
+
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-go@v5
-      with:
-        go-version: 1.27.5
-    - run: go mod download
-    - run: DISPOSABLE=yes go test -race -count=1 ./... && go vet ./...
-    env:
-      DATABASE_URL: postgres://postgres:localdemo@127.0.0.1:55432/postgres?sslmode=disable
+  go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16
         env:
           POSTGRES_PASSWORD: localdemo
-        ports:
-        - 55432:5432
-        options: --health-cmd "pg_isready -U postgres" --health-interval 3s --health-timeout
-          3s --health-retries 15
+        ports: ["55432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 3s
+          --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Format
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: Vet
+        run: go vet ./...
+      - name: Scoped role and disposable database
+        run: |
+          sh scripts/dev-db.sh relayq_ci > "$RUNNER_TEMP/env.sh"
+          sed -E "s/^export ([A-Z_]+)='(.*)'$/\1=\2/" "$RUNNER_TEMP/env.sh" >> "$GITHUB_ENV"
+      - name: Unit and PostgreSQL integration tests (race detector)
+        run: go test -race -count=1 -timeout 10m ./...
+      - name: Demo smoke test
+        run: |
+          sh demo.sh | tee demo.out
+          grep -q "status=succeeded  attempts=2  receipts=1" demo.out
+      - name: Refuses an unmarked database
+        run: |
+          # Built binary, not go run: go run reports a child's exit 3 as its own exit 1.
+          go build -o "$RUNNER_TEMP/relay" .
+          set +e
+          RELAYQ_DATABASE_URL="$RELAYQ_UNMARKED_DATABASE_URL" RELAYQ_SCHEMA=relayq_demo "$RUNNER_TEMP/relay" demo-reset
+          code=$?
+          set -e
+          echo "exit code $code"
+          test "$code" = 3
+      - name: Benchmark smoke (tiny, not a measurement)
+        run: go run . bench --jobs 200 --workers 1,4 --modes phased,concurrent --repeats 1 --warmup 0 --out "$RUNNER_TEMP/bench"
+
+  # The README quick start, run as written against the Docker Compose
+  # database, so the documented setup is checked on every push.
+  quickstart:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RELAYQ_DATABASE_URL: postgres://relayq_dev:relayq_local_only@127.0.0.1:55432/relayq_dev?sslmode=disable
+      RELAYQ_TEST_DATABASE_URL: postgres://relayq_dev:relayq_local_only@127.0.0.1:55432/relayq_dev?sslmode=disable
+      RELAYQ_UNMARKED_DATABASE_URL: postgres://relayq_dev:relayq_local_only@127.0.0.1:55432/relayq_dev_unmarked?sslmode=disable
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Start the database with Docker Compose
+        run: docker compose up -d --wait
+      - name: Crash demo
+        run: |
+          DISPOSABLE=yes sh demo.sh | tee demo.out
+          grep -q "status=succeeded  attempts=2  receipts=1" demo.out
+      - name: API, worker and a submitted job
+        run: |
+          export RELAYQ_SCHEMA=relayq_demo
+          ./relay api > api.log 2>&1 &
+          ./relay worker > worker.log 2>&1 &
+          for i in $(seq 50); do curl -fsS http://127.0.0.1:8080/healthz > /dev/null && break; sleep 0.2; done
+          ./relay submit --key order-42 --payload '{"amount_cents":700}' --wait 10s | tee submit.out
+          grep -q '"status":"succeeded"' submit.out
+      - name: Tests against the Compose database
+        run: go test -count=1 -timeout 10m ./...
+      - name: Logs on failure
+        if: failure()
+        run: cat api.log worker.log || true
+      - name: Clean up
+        if: always()
+        run: docker compose down -v
+
+  clients:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Python client
+        working-directory: clients/python
+        run: python3 -I -m unittest discover -v -s . -p 'test_*.py'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+      - name: TypeScript client
+        working-directory: clients/typescript
+        run: npm ci --no-audit --no-fund && npm test
+
+  full:
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'full'
+    needs: [go]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Local PostgreSQL 16 that the job can restart
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq postgresql-16
+          sudo systemctl stop postgresql || true
+      - name: Restart-under-load test
+        run: sh scripts/restart-test.sh
+      - name: Benchmark, 1,000 jobs, 5 repeats
+        run: |
+          eval "$(sh scripts/local-pg.sh env)"
+          go run . bench --jobs 1000 --workers 1,4,10,16,32 --modes phased,concurrent --repeats 5 --out bench-results --label ci-1k
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: bench-results
+          path: bench-results/
+          retention-days: 14

@@ -1,0 +1,10 @@
+{
+  "all_valid": true,
+  "checks": [
+    "every accepted job id is succeeded",
+    "receipts == accepted",
+    "attempts == accepted + retries"
+  ],
+  "invalid": [],
+  "runs": 75
+}
