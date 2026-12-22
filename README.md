@@ -23,7 +23,6 @@ succeeds. Two attempts, one receipt. Real capture from a local database.*
 
 A replacement worker can claim an expired job. When the original worker returns, its old token cannot complete the replacement’s lease. The [state transition rules](docs/semantics.md) explain the database check. External writes can still happen twice, so use a stable idempotency key for the operation across attempts. See [failure tests](docs/testing.md) and [operations](docs/operations.md).
 
-
 ## Why this exists
 
 Most applications that need background jobs already run PostgreSQL. Using it
@@ -151,6 +150,19 @@ long enough to watch heartbeats or cancel it).
 ```bash
 docker compose down -v           # or: sh scripts/local-pg.sh destroy
 ```
+
+## Trace a job across a worker restart
+
+| Stage | Implementation | Question to answer |
+| --- | --- | --- |
+| Submission | [Job storage](internal/store/jobs.go) | Which queue and key identify this submission? |
+| Claim and renewal | [Lease operations](internal/store/lease.go) | Which worker still has authority to update the job? |
+| Execution | [Worker loop](internal/worker/worker.go) | Did the handler finish before the lease expired? |
+| Effect tracking | [Receipt storage](internal/store/receipts.go) | Is a receipt already recorded for the queue and key? |
+
+Use the quick-start example in an isolated database. Repeat the submission with the same key and payload, then compare its job identity with a submission using a fresh key. Keep the queue constant throughout. Look at [the store tests](internal/store/store_test.go) for the behavior expected when a claim expires.
+
+When diagnosing duplicate effects, record the application operation key separately from the lease token. A retry needs a new claim while the external operation still represents the same business action.
 
 ## Documentation
 
