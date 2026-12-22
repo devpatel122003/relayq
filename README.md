@@ -1,5 +1,7 @@
 # RelayQ
 
+[![test](https://github.com/devpatel122003/relayq/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/devpatel122003/relayq/actions/workflows/test.yml?query=branch%3Amain)
+
 **Background jobs on PostgreSQL that survive crashed workers, lost connections
 and database restarts, with a demo that shows exactly where "at least once"
 stops protecting you.**
