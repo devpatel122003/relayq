@@ -90,7 +90,7 @@ permanently, `{"sleep_ms": 5000}` runs long enough to try cancel and heartbeats.
 
 ```bash
 RELAYQ_DISPOSABLE=yes go test -race -count=1 ./... && go vet ./...
-(cd clients/python && python3 -m unittest -v test_relayq_client)
+(cd clients/python && python3 -I -m unittest discover -v -s . -p 'test_*.py')
 (cd clients/typescript && npm ci && npm test)
 RELAYQ_DISPOSABLE=yes go run . bench --jobs 1000 --workers 1,4,10 --repeats 5
 python3 scripts/bench_report.py bench/runs/<run-folder> ...

@@ -80,7 +80,7 @@ jobs:
           persist-credentials: false
       - name: Python client
         working-directory: clients/python
-        run: python3 -I -m unittest -v test_relayq_client
+        run: python3 -I -m unittest discover -v -s . -p 'test_*.py'
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
