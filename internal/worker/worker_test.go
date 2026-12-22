@@ -623,3 +623,22 @@ func TestAbandonedHandlerStopsRenewing(t *testing.T) {
 		return n == 1
 	})
 }
+
+// Batching is the default; the unbatched path (kept for comparison runs)
+// must still deliver every job exactly once.
+func TestUnbatchedPathStillWorks(t *testing.T) {
+	s := testdb.New(t, 8)
+	for i := 0; i < 60; i++ {
+		enqueue(t, s, "demo", fmt.Sprint("u", i), `1`)
+	}
+	c := cfg("demo")
+	c.Concurrency = 6
+	c.NoClaimBatch, c.NoCompleteBatch = true, true
+	drain(t, s, c, demoHandlers(), 20*time.Second)
+	if n := count(t, s, `select count(*) from jobs where status='succeeded'`); n != 60 {
+		t.Fatalf("succeeded %d", n)
+	}
+	if n := count(t, s, `select count(*) from receipts`); n != 60 {
+		t.Fatalf("receipts %d", n)
+	}
+}

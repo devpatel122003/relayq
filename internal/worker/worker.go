@@ -75,6 +75,13 @@ type Config struct {
 	Schedules         bool          // run the recurring-schedule loop
 	ExitWhenIdle      bool          // stop once the queues have nothing ready, scheduled or running
 
+	// Claims and completions from different slots are batched into one
+	// statement each while another such statement is in flight (see group.go).
+	// These switch batching off, for comparison.
+	NoClaimBatch    bool
+	NoCompleteBatch bool
+	BatchWriters    int // claim (and complete) batches in flight at once; default 2
+
 	// AfterHandler runs after the handler returns and heartbeats stop, before
 	// the result is written. Tests use it to stall a worker; the demo does not.
 	AfterHandler func(l *store.Lease)
@@ -97,6 +104,8 @@ type Pool struct {
 	claims   atomic.Uint64
 	stopping atomic.Bool
 	abandon  chan struct{} // closed when Run gives up on handlers that ignore cancellation
+	claimG   *group[string, *store.Lease]
+	doneG    *group[*store.Lease, struct{}]
 
 	rmu sync.Mutex
 	rng *rand.Rand
@@ -160,6 +169,13 @@ func New(s *store.Store, cfg Config, handlers map[string]Handler) (*Pool, error)
 			p.sems[q] = make(chan struct{}, n)
 		}
 	}
+	if cfg.BatchWriters <= 0 {
+		cfg.BatchWriters = 2
+		p.cfg.BatchWriters = 2
+	}
+	batch := max(cfg.Concurrency, 1)
+	p.claimG = &group[string, *store.Lease]{max: batch, par: cfg.BatchWriters, write: p.claimBatch}
+	p.doneG = &group[*store.Lease, struct{}]{max: batch, par: cfg.BatchWriters, write: p.completeBatch}
 	return p, nil
 }
 
@@ -291,13 +307,8 @@ func (p *Pool) slot(ctx, hctx context.Context, i int) {
 			if !p.acquire(q) {
 				continue
 			}
-			fair := p.cfg.FairnessEvery > 0 && p.claims.Add(1)%uint64(p.cfg.FairnessEvery) == 0
 			started := time.Now()
-			// The claim is not tied to ctx: cancelling mid-statement could
-			// commit a claim whose reply we never read.
-			cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			l, err := p.s.Claim(cctx, q, store.ClaimOptions{Lease: p.cfg.Lease, WorkerID: p.cfg.ID, Fair: fair})
-			cancel()
+			l, err := p.claim(q)
 			switch {
 			case errors.Is(err, store.ErrNoJob):
 				p.release(q)
@@ -320,6 +331,90 @@ func (p *Pool) slot(ctx, hctx context.Context, i int) {
 			sleep(ctx, p.jitter(dbWait, 0.2))
 		case !ran:
 			sleep(ctx, p.jitter(p.cfg.PollInterval, 0.2))
+		}
+	}
+}
+
+// claim takes one job from q, batched with other slots' claims unless
+// NoClaimBatch is set. The claim is not tied to the worker's context:
+// cancelling mid-statement could commit a claim whose reply we never read.
+func (p *Pool) claim(q string) (*store.Lease, error) {
+	if !p.cfg.NoClaimBatch {
+		return p.claimG.do(q)
+	}
+	fair := p.cfg.FairnessEvery > 0 && p.claims.Add(1)%uint64(p.cfg.FairnessEvery) == 0
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	p.m.Statements.Inc("claim")
+	return p.s.Claim(ctx, q, store.ClaimOptions{Lease: p.cfg.Lease, WorkerID: p.cfg.ID, Fair: fair})
+}
+
+// claimBatch claims for every queued request with one statement per queue.
+// Fairness is kept by count: if the batch crosses k multiples of
+// FairnessEvery, k of its jobs are taken oldest-first, as k separate fair
+// claims would have been.
+func (p *Pool) claimBatch(batch []*groupReq[string, *store.Lease]) {
+	byQueue := map[string][]*groupReq[string, *store.Lease]{}
+	var order []string
+	for _, r := range batch {
+		if byQueue[r.in] == nil {
+			order = append(order, r.in)
+		}
+		byQueue[r.in] = append(byQueue[r.in], r)
+	}
+	for _, q := range order {
+		reqs := byQueue[q]
+		n := len(reqs)
+		fair := 0
+		if every := uint64(p.cfg.FairnessEvery); p.cfg.FairnessEvery > 0 {
+			end := p.claims.Add(uint64(n))
+			fair = int(end/every - (end-uint64(n))/every)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		var got []*store.Lease
+		var err error
+		o := store.ClaimOptions{Lease: p.cfg.Lease, WorkerID: p.cfg.ID}
+		if fair > 0 {
+			o.Fair = true
+			p.m.Statements.Inc("claim")
+			got, err = p.s.ClaimN(ctx, q, o, fair)
+			o.Fair = false
+		}
+		if err == nil && len(got) < n {
+			var more []*store.Lease
+			p.m.Statements.Inc("claim")
+			more, err = p.s.ClaimN(ctx, q, o, n-len(got))
+			got = append(got, more...)
+		}
+		cancel()
+		for i, r := range reqs {
+			switch {
+			case i < len(got):
+				r.out = got[i] // leases already claimed are handed out even if a later statement failed
+			case err != nil:
+				r.err = err
+			default:
+				r.err = store.ErrNoJob
+			}
+		}
+	}
+}
+
+// completeBatch completes every queued lease in one statement.
+func (p *Pool) completeBatch(batch []*groupReq[*store.Lease, struct{}]) {
+	ls := make([]*store.Lease, len(batch))
+	for i, r := range batch {
+		ls[i] = r.in
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	p.m.Statements.Inc("complete")
+	errs, err := p.s.CompleteMany(ctx, ls)
+	for i, r := range batch {
+		if err != nil {
+			r.err = err
+		} else {
+			r.err = errs[i]
 		}
 	}
 }
@@ -394,7 +489,14 @@ func (p *Pool) finish(l *store.Lease, herr error, st *attempt, shutdown bool) (s
 	switch {
 	case herr == nil:
 		outcome = "succeeded"
-		op = func(ctx context.Context) error { return p.s.Complete(ctx, l) }
+		op = func(ctx context.Context) error {
+			if p.cfg.NoCompleteBatch {
+				p.m.Statements.Inc("complete")
+				return p.s.Complete(ctx, l)
+			}
+			_, err := p.doneG.do(l)
+			return err
+		}
 	case shutdown && !IsPermanent(herr):
 		outcome = "released"
 		op = func(ctx context.Context) error { return p.s.Release(ctx, l, "worker shutdown") }

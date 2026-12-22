@@ -37,6 +37,8 @@ type Config struct {
 	Pools     []int
 	Modes     []string // phased, concurrent
 	Prepared  []bool   // prepare hot-path statements (the default in the app)
+	Batch     []string // write batching: all (default in the app), complete, none
+	Writers   []int    // batches in flight at once (worker.Config.BatchWriters)
 	Repeats   int
 	Warmup    int
 	Seed      int64
@@ -57,6 +59,8 @@ type Record struct {
 	OrderIndex int     `json:"order_index"`
 	HandlerMS  int     `json:"handler_ms"`
 	Prepared   bool    `json:"prepared"`
+	Batch      string  `json:"batch"`
+	Writers    int     `json:"batch_writers"`
 	EnqueueS   float64 `json:"enqueue_s,omitempty"`
 	EnqueueRPS float64 `json:"enqueue_rate,omitempty"`
 	DrainS     float64 `json:"drain_s,omitempty"`
@@ -64,7 +68,11 @@ type Record struct {
 	E2ES       float64 `json:"e2e_s,omitempty"`
 	E2ERPS     float64 `json:"e2e_rate,omitempty"`
 
-	PoolWaitCount int64   `json:"pool_wait_count"`
+	PoolWaitCount int64 `json:"pool_wait_count"`
+	// Worker write statements during the timed phase (claims include empty
+	// polls). The demo handler adds one receipt statement per job on top.
+	ClaimStmts    int64   `json:"claim_statements"`
+	CompleteStmts int64   `json:"complete_statements"`
 	PoolWaitMS    float64 `json:"pool_wait_ms"`
 	LeaseExpired  int     `json:"lease_expired"`
 	Retries       int     `json:"retries"`
@@ -115,6 +123,8 @@ func Main(ctx context.Context, args []string, stdout io.Writer, log *slog.Logger
 	out := fs.String("out", "bench-results", "directory for run folders")
 	label := fs.String("label", "", "name suffix for the run folder")
 	prepared := fs.String("prepared", "true", "true, false or true,false (A/B of prepared hot-path statements)")
+	writers := fs.String("batch-writers", "2", "comma list of batches in flight at once")
+	batch := fs.String("batch", "all", "comma list of all, complete, none (batching of claims and completions across slots)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -133,6 +143,16 @@ func Main(ctx context.Context, args []string, stdout io.Writer, log *slog.Logger
 		}
 		c.Prepared = append(c.Prepared, b)
 	}
+	if c.Writers, err = ints(*writers); err != nil {
+		return err
+	}
+	for _, b := range strings.Split(*batch, ",") {
+		b = strings.TrimSpace(b)
+		if b != "all" && b != "complete" && b != "none" {
+			return fmt.Errorf("bad --batch value %q", b)
+		}
+		c.Batch = append(c.Batch, b)
+	}
 	for _, m := range strings.Split(*modes, ",") {
 		if m != "phased" && m != "concurrent" {
 			return fmt.Errorf("unknown mode %q", m)
@@ -146,6 +166,8 @@ type cfgKey struct {
 	mode          string
 	workers, pool int
 	prepared      bool
+	batch         string
+	writers       int
 }
 
 // Run executes the benchmark and writes meta.json, runs.jsonl and
@@ -181,7 +203,7 @@ func Run(ctx context.Context, c Config, argv []string, stdout io.Writer, log *sl
 	log.Info("bench", "dir", dir, "jobs", c.Jobs, "workers", c.Workers, "pools", c.Pools, "modes", c.Modes, "repeats", c.Repeats)
 
 	if c.Warmup > 0 {
-		r := one(ctx, url, c, cfgKey{"phased", c.Workers[len(c.Workers)-1], c.Pools[0], c.Prepared[0]}, c.Warmup, 0, 0, log)
+		r := one(ctx, url, c, cfgKey{"phased", c.Workers[len(c.Workers)-1], c.Pools[0], c.Prepared[0], c.Batch[0], c.Writers[0]}, c.Warmup, 0, 0, log)
 		log.Info("warmup done (not recorded)", "drain_rate", int(r.DrainRPS), "error", r.Error)
 	}
 	var keys []cfgKey
@@ -189,7 +211,14 @@ func Run(ctx context.Context, c Config, argv []string, stdout io.Writer, log *sl
 		for _, p := range c.Pools {
 			for _, w := range c.Workers {
 				for _, pr := range c.Prepared {
-					keys = append(keys, cfgKey{m, w, p, pr})
+					for _, b := range c.Batch {
+						for _, bw := range c.Writers {
+							if b == "none" && bw != c.Writers[0] {
+								continue // writers only matter when batching
+							}
+							keys = append(keys, cfgKey{m, w, p, pr, b, bw})
+						}
+					}
 				}
 			}
 		}
@@ -277,7 +306,7 @@ func collectMeta(ctx context.Context, s *store.Store, c Config, argv []string) m
 	return map[string]any{
 		"revision": cmdOut("git", "rev-parse", "HEAD"), "dirty": dirty != "" && dirty != "unknown", "dirty_files": dirty,
 		"schema_version": store.LatestVersion(), "seed": c.Seed, "jobs": c.Jobs, "workers": c.Workers, "pools": c.Pools,
-		"modes": c.Modes, "prepared": c.Prepared, "repeats": c.Repeats, "warmup_jobs": c.Warmup, "handler_ms": c.HandlerMS,
+		"modes": c.Modes, "prepared": c.Prepared, "batch": c.Batch, "batch_writers": c.Writers, "repeats": c.Repeats, "warmup_jobs": c.Warmup, "handler_ms": c.HandlerMS,
 		"hardware": map[string]any{"cpu": cpu, "logical_cpus": runtime.NumCPU(), "memory": mem, "os": runtime.GOOS + "/" + runtime.GOARCH},
 		"go":       runtime.Version(), "postgres": pg, "go_sum_sha256": sum, "command": strings.Join(argv, " "),
 		"started_at": time.Now().UTC().Format(time.RFC3339),
@@ -315,7 +344,7 @@ func rusage() float64 {
 }
 
 func one(ctx context.Context, url string, c Config, k cfgKey, n, rep, order int, log *slog.Logger) (r Record) {
-	r = Record{Mode: k.mode, Jobs: n, Workers: k.workers, Pool: k.pool, Prepared: k.prepared, Repeat: rep, OrderIndex: order, HandlerMS: c.HandlerMS, Activity: map[string]int{}}
+	r = Record{Mode: k.mode, Jobs: n, Workers: k.workers, Pool: k.pool, Prepared: k.prepared, Batch: k.batch, Writers: k.writers, Repeat: rep, OrderIndex: order, HandlerMS: c.HandlerMS, Activity: map[string]int{}}
 	schema := store.RunSchema("bench")
 	r.RunID = schema
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
@@ -349,7 +378,8 @@ func one(ctx context.Context, url string, c Config, k cfgKey, n, rep, order int,
 	}
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	p, err := worker.New(s, worker.Config{Queues: []string{"bench"}, Concurrency: k.workers, Lease: 30 * time.Second,
-		PollInterval: 20 * time.Millisecond, Logger: quiet, Seed: uint64(c.Seed)},
+		PollInterval: 20 * time.Millisecond, Logger: quiet, Seed: uint64(c.Seed),
+		NoClaimBatch: k.batch != "all", NoCompleteBatch: k.batch == "none", BatchWriters: k.writers},
 		map[string]worker.Handler{"bench": demo.Handler(demo.Options{})})
 	if err != nil {
 		r.Error = err.Error()
@@ -453,6 +483,8 @@ from pg_stat_activity where application_name = $1 group by 1`, app)
 			r.Error = err.Error()
 		}
 		r.DrainRPS = float64(n) / r.DrainS
+		r.ClaimStmts = int64(p.Metrics().Statements.Value("claim"))
+		r.CompleteStmts = int64(p.Metrics().Statements.Value("complete"))
 		r.PoolWaitCount = st1.WaitCount - st0.WaitCount
 		r.PoolWaitMS = float64(st1.WaitDuration-st0.WaitDuration) / 1e6
 	case "concurrent":

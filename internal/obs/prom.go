@@ -226,6 +226,7 @@ type WorkerMetrics struct {
 	HeartbeatFails *CounterVec   // queue
 	DBErrors       *CounterVec   // op
 	Reaped         *CounterVec   // (none)
+	Statements     *CounterVec   // op: claim, complete
 	InFlight       *GaugeVec     // queue
 	QueueWait      *HistogramVec // queue
 	HandlerSeconds *HistogramVec // queue
@@ -243,6 +244,7 @@ func NewWorkerMetrics() *WorkerMetrics {
 		HeartbeatFails: r.NewCounter("relayq_heartbeat_errors_total", "Lease renewals that failed with a database error.", "queue"),
 		DBErrors:       r.NewCounter("relayq_db_errors_total", "Database errors seen by the worker loop.", "op"),
 		Reaped:         r.NewCounter("relayq_reaped_total", "Expired leases recovered by this process's reaper."),
+		Statements:     r.NewCounter("relayq_write_statements_total", "Claim and complete statements sent; with batching, one statement covers several jobs.", "op"),
 		InFlight:       r.NewGauge("relayq_in_flight", "Handlers currently running in this process.", "queue"),
 		QueueWait:      r.NewHistogram("relayq_queue_wait_seconds", "Claim time minus due time, by database clock.", DefaultSeconds, "queue"),
 		HandlerSeconds: r.NewHistogram("relayq_handler_seconds", "Handler run time.", DefaultSeconds, "queue"),

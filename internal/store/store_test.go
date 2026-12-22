@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"testing"
@@ -493,4 +494,86 @@ func TestCancelWinsOverPermanentFailure(t *testing.T) {
 	if st, err := s.Fail(ctx, l, store.FailParams{Err: "bad", Permanent: true}); err != nil || st != store.Cancelled {
 		t.Fatal(st, err)
 	}
+}
+
+// A batched completion is fenced row by row: the stale lease in the middle is
+// rejected and left alone, the others succeed, and replaying the same batch
+// (a lost reply) reports success for the rows this attempt already finished.
+func TestCompleteManyFencesEachRow(t *testing.T) {
+	s := testdb.New(t, 4)
+	for _, k := range []string{"a", "b", "c"} {
+		enqueue(t, s, store.EnqueueParams{Queue: "q", Key: k, Payload: json.RawMessage(`1`)})
+	}
+	ls, err := s.ClaimN(ctx, "q", store.ClaimOptions{Lease: time.Minute}, 3)
+	if err != nil || len(ls) != 3 {
+		t.Fatal(len(ls), err)
+	}
+	stale := *ls[1]
+	stale.Token = "00000000-0000-0000-0000-000000000000" // a token from an older attempt
+	batch := []*store.Lease{ls[0], &stale, ls[2]}
+	errs, err := s.CompleteMany(ctx, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errs[0] != nil || !errors.Is(errs[1], store.ErrLeaseLost) || errs[2] != nil {
+		t.Fatal(errs)
+	}
+	for i, want := range []string{store.Succeeded, store.Running, store.Succeeded} {
+		if j, _ := s.Get(ctx, ls[i].ID); j.Status != want {
+			t.Fatalf("job %d: %s, want %s", i, j.Status, want)
+		}
+	}
+	if n := countRows(t, s, `select count(*) from job_events where kind='stale_ack_rejected' and job_id=$1`, ls[1].ID); n != 1 {
+		t.Fatalf("stale events %d", n)
+	}
+	// Replay: the reply to the first call was "lost".
+	errs, err = s.CompleteMany(ctx, []*store.Lease{ls[0], ls[2]})
+	if err != nil || errs[0] != nil || errs[1] != nil {
+		t.Fatal("replayed batch", errs, err)
+	}
+	if n := countRows(t, s, `select count(*) from job_events where kind='succeeded'`); n != 2 {
+		t.Fatalf("succeeded events %d (replay must not write again)", n)
+	}
+}
+
+// ClaimN takes jobs in the order separate claims would, each with its own
+// token and attempt row, and returns nothing (not an error) when idle.
+func TestClaimNMatchesSeparateClaims(t *testing.T) {
+	s := testdb.New(t, 4)
+	for i, pr := range []int{0, 5, 1, 5, 0} {
+		enqueue(t, s, store.EnqueueParams{Queue: "q", Key: fmt.Sprint(i), Priority: pr, Payload: json.RawMessage(`1`)})
+	}
+	ls, err := s.ClaimN(ctx, "q", store.ClaimOptions{Lease: time.Minute}, 3)
+	if err != nil || len(ls) != 3 {
+		t.Fatal(len(ls), err)
+	}
+	var keys []string
+	toks := map[string]bool{}
+	for _, l := range ls {
+		keys = append(keys, l.Key)
+		toks[l.Token] = true
+	}
+	if fmt.Sprint(keys) != "[1 3 2]" || len(toks) != 3 {
+		t.Fatalf("order %v, distinct tokens %d", keys, len(toks))
+	}
+	if n := countRows(t, s, `select count(*) from job_attempts`); n != 3 {
+		t.Fatalf("attempt rows %d", n)
+	}
+	rest, err := s.ClaimN(ctx, "q", store.ClaimOptions{Lease: time.Minute, Fair: true}, 10)
+	if err != nil || len(rest) != 2 || rest[0].Key != "0" {
+		t.Fatal(len(rest), err)
+	}
+	none, err := s.ClaimN(ctx, "q", store.ClaimOptions{Lease: time.Minute}, 4)
+	if err != nil || len(none) != 0 {
+		t.Fatal(len(none), err)
+	}
+}
+
+func countRows(t *testing.T, s *store.Store, q string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := s.DB.QueryRow(q, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }

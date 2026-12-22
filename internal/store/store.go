@@ -115,6 +115,13 @@ func (s *Store) hotRow(ctx context.Context, query string, args ...any) *sql.Row 
 	return s.DB.QueryRowContext(ctx, query, args...)
 }
 
+func (s *Store) hotQuery(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if st := s.stmt(ctx, query); st != nil {
+		return st.QueryContext(ctx, args...)
+	}
+	return s.DB.QueryContext(ctx, query, args...)
+}
+
 func (s *Store) hotExec(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	if st := s.stmt(ctx, query); st != nil {
 		return st.ExecContext(ctx, args...)
