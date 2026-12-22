@@ -19,6 +19,11 @@ writes the receipt and exits with status 42 before acknowledging; its lease
 expires, worker 2 claims attempt 2, finds the receipt already there and
 succeeds. Two attempts, one receipt. Real capture from a local database.*
 
+## What happens if a worker finishes late?
+
+A replacement worker can claim an expired job. When the original worker returns, its old token cannot complete the replacement’s lease. The [state transition rules](docs/semantics.md) explain the database check. External writes can still happen twice, so use a stable idempotency key for the operation across attempts. See [failure tests](docs/testing.md) and [operations](docs/operations.md).
+
+
 ## Why this exists
 
 Most applications that need background jobs already run PostgreSQL. Using it
