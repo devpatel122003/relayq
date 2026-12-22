@@ -3,6 +3,44 @@
 All numbers below come from `relayq bench` runs on one local machine. They
 describe this implementation on this hardware, not a production deployment.
 
+## Summary
+
+- **Batching found and fixed the real bottleneck.** Without batching,
+  throughput stopped growing at about 4,500 jobs/s, and database wait
+  sampling showed commits queuing to write the transaction log. Claims and
+  completions from different worker slots now share one statement, which took
+  32 workers from 4,318 to 7,354 jobs/s on 100,000 jobs. It makes no
+  difference at 1 to 10 workers, and the benchmarks say so.
+  ([details](#fixing-it-batched-claims-and-completions))
+- **Wake-ups make an idle queue fast without hammering the database.**
+  With jobs arriving one at a time and workers polling every 250 ms, a new
+  job waited a median of 42.6 ms with 4 workers. Workers now `LISTEN` for a
+  notification sent with each insert, which brought that to 1.0 ms (p95 from
+  146.8 ms to 2.2 ms). Polling every 20 ms instead only reached 5.4 ms and
+  sent 5.08 claim statements per job, against 2.20 with `LISTEN`.
+  ([details](#waking-idle-workers-listennotify))
+- **With realistic job durations the queue gets out of the way.** With jobs
+  that take 50 ms, 64 workers ran at 1,152 jobs/s, 90% of the 1,280 they could
+  reach if the queue cost nothing. With 5 ms jobs the queue starts to matter
+  around 64 workers, where batching raised throughput from 3,134 to 4,235
+  jobs/s. ([details](#handlers-that-do-work-5-ms-and-50-ms-per-job))
+- **Wake-ups no longer slow down enqueue.** PostgreSQL makes transactions
+  that sent a `NOTIFY` take turns at commit, so one notification per insert
+  cut parallel single-row enqueue from 3,526 to 2,014 jobs/s. Sending at most
+  one per queue every 5 ms brought it to 3,643 against 3,665 without
+  notifications (15 runs each), while an idle worker still picks up a new job
+  in about 1 ms. ([details](#wake-up-notifications-under-heavy-enqueue-load))
+- **A million-job run found a slowdown, and tuning autovacuum fixed it.**
+  Throughput fell as dead row versions piled up between autovacuum passes
+  (every claim and completion leaves one). Vacuuming `jobs` at 2% dead rows
+  and checking every 10 s raised one-million-job throughput with 32 workers
+  from 2,945 to 3,415 jobs/s, every job exactly once. PostgreSQL's group
+  commit (`commit_delay`) made every configuration slower.
+  ([details](#one-million-jobs))
+- **Prepared statements matter at one worker.** Preparing the hot-path
+  statements took a single worker from 437 to 1,133 jobs/s, because each
+  claim no longer pays for planning.
+
 ## Method
 
 - **What a job does.** The demo handler: one `INSERT ... ON CONFLICT DO NOTHING`

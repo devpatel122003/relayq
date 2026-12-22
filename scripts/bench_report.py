@@ -601,11 +601,10 @@ def main(folders):
     if headline:
         replace_block(ROOT / "README.md", "bench-headline", "\n".join(
             ["| Measurement | Baseline | Result | Data |", "| --- | ---: | ---: | --- |"] + headline +
-            ["", f"Local runs on {hw(any_run['meta'])}. Not a production deployment. Method and caveats: [BENCHMARKS.md](BENCHMARKS.md).",
-             "", "Compare numbers within a row, not across rows. Each row's two columns were measured in the same run, alternating; "
-             "different rows come from different runs, and this cloud VM's speed drifted between them "
-             "(see [Confounders](BENCHMARKS.md#confounders))."] +
-            ([""] + charts if charts else [])))
+            ["", f"One {any_run['meta']['hardware']['logical_cpus']}-CPU cloud VM, PostgreSQL on the same machine; not production. "
+             "Compare within a row only: each row's two columns were measured alternately in one session, and the VM's speed "
+             "drifted between sessions ([confounders](BENCHMARKS.md#confounders))."] +
+            ([""] + charts[:1] if charts else [])))
     print("wrote", ", ".join(sorted(p.name for p in OUT.glob("*.svg"))))
 
 
