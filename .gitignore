@@ -14,3 +14,6 @@ synthetic/
 workflow-*.json
 checkpoint-*
 check.test
+bench-results/
+clients/typescript/dist/
+clients/typescript/node_modules/

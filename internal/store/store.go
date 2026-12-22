@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/lib/pq" // PostgreSQL driver
@@ -24,6 +25,9 @@ var migrationFS embed.FS
 type Store struct {
 	DB     *sql.DB
 	Schema string
+
+	prepare bool
+	stmts   sync.Map // query text -> *sql.Stmt
 }
 
 var schemaName = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
@@ -37,6 +41,9 @@ type Options struct {
 	MaxConns int    // default 12
 	// AppName shows up in pg_stat_activity, which the benchmark samples.
 	AppName string
+	// NoPrepare sends hot-path statements unprepared (re-planned on every
+	// call). Only the benchmark sets it, to measure the difference.
+	NoPrepare bool
 }
 
 // Open connects with search_path pinned to opts.Schema. It runs no DDL.
@@ -77,7 +84,42 @@ func Open(ctx context.Context, rawURL string, opts Options) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("connect: %w", err)
 	}
-	return &Store{DB: db, Schema: opts.Schema}, nil
+	return &Store{DB: db, Schema: opts.Schema, prepare: !opts.NoPrepare}, nil
+}
+
+// stmt returns a prepared statement for a hot-path query. database/sql
+// re-prepares it on each pooled connection as needed. Preparing skips the
+// per-call planning and the Parse/Describe round trip; see BENCHMARKS.md.
+func (s *Store) stmt(ctx context.Context, query string) *sql.Stmt {
+	if !s.prepare {
+		return nil
+	}
+	if v, ok := s.stmts.Load(query); ok {
+		return v.(*sql.Stmt)
+	}
+	st, err := s.DB.PrepareContext(ctx, query)
+	if err != nil {
+		return nil // fall back to an unprepared call; the error resurfaces there
+	}
+	if v, loaded := s.stmts.LoadOrStore(query, st); loaded {
+		st.Close()
+		return v.(*sql.Stmt)
+	}
+	return st
+}
+
+func (s *Store) hotRow(ctx context.Context, query string, args ...any) *sql.Row {
+	if st := s.stmt(ctx, query); st != nil {
+		return st.QueryRowContext(ctx, args...)
+	}
+	return s.DB.QueryRowContext(ctx, query, args...)
+}
+
+func (s *Store) hotExec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if st := s.stmt(ctx, query); st != nil {
+		return st.ExecContext(ctx, args...)
+	}
+	return s.DB.ExecContext(ctx, query, args...)
 }
 
 func withParams(raw string, params map[string]string) (string, error) {
@@ -96,8 +138,11 @@ func withParams(raw string, params map[string]string) (string, error) {
 	return u.String(), nil
 }
 
-// Close closes the pool.
-func (s *Store) Close() error { return s.DB.Close() }
+// Close closes prepared statements and the pool.
+func (s *Store) Close() error {
+	s.stmts.Range(func(_, v any) bool { v.(*sql.Stmt).Close(); return true })
+	return s.DB.Close()
+}
 
 type migration struct {
 	version int

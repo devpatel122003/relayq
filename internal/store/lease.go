@@ -37,7 +37,7 @@ func (s *Store) Claim(ctx context.Context, queue string, o ClaimOptions) (*Lease
 	if o.Fair {
 		order = `run_at, id`
 	}
-	row := s.DB.QueryRowContext(ctx, `
+	row := s.hotRow(ctx, `
 with c as (
   select id from jobs
   where queue = $1 and status in ('ready','scheduled') and run_at <= now()
@@ -78,7 +78,7 @@ const owned = `id=$1 and lease_token=$2 and status='running' and lease_expires_a
 // Renew extends the lease by d from database now. It returns whether a cancel
 // was requested, or ErrLeaseLost if the token no longer owns the job.
 func (s *Store) Renew(ctx context.Context, l *Lease, d time.Duration) (cancelRequested bool, err error) {
-	err = s.DB.QueryRowContext(ctx, `update jobs set lease_expires_at=now()+make_interval(secs => $3), heartbeat_at=now()
+	err = s.hotRow(ctx, `update jobs set lease_expires_at=now()+make_interval(secs => $3), heartbeat_at=now()
 where `+owned+` returning cancel_requested`, l.ID, l.Token, d.Seconds()).Scan(&cancelRequested)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, ErrLeaseLost
@@ -92,7 +92,7 @@ func (s *Store) Progress(ctx context.Context, l *Lease, v any) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.DB.ExecContext(ctx, `update jobs set progress=$3::jsonb, updated_at=now() where `+owned, l.ID, l.Token, string(b))
+	res, err := s.hotExec(ctx, `update jobs set progress=$3::jsonb, updated_at=now() where `+owned, l.ID, l.Token, string(b))
 	return affected(res, err)
 }
 
@@ -114,7 +114,7 @@ func affected(res sql.Result, err error) error {
 // owns it now; the rejection is recorded as a stale_ack_rejected event.
 func (s *Store) Complete(ctx context.Context, l *Lease) error {
 	var id int64
-	err := s.DB.QueryRowContext(ctx, `
+	err := s.hotRow(ctx, `
 with u as (
   update jobs set status='succeeded', lease_token=null, lease_expires_at=null, finished_at=now(),
     last_error=null, updated_at=now()
@@ -147,7 +147,7 @@ type FailParams struct {
 // otherwise scheduled again after Delay. It returns the new status.
 func (s *Store) Fail(ctx context.Context, l *Lease, p FailParams) (string, error) {
 	var status string
-	err := s.DB.QueryRowContext(ctx, `
+	err := s.hotRow(ctx, `
 with u as (
   update jobs set
     status = case when $4 then 'dead' when cancel_requested then 'cancelled'
@@ -171,7 +171,7 @@ select status from u`, l.ID, l.Token, p.Err, p.Permanent, p.Delay.Seconds()).Sca
 // use it when shutdown interrupts a handler.
 func (s *Store) Release(ctx context.Context, l *Lease, reason string) error {
 	var id int64
-	err := s.DB.QueryRowContext(ctx, `
+	err := s.hotRow(ctx, `
 with u as (
   update jobs set status = case when cancel_requested then 'cancelled' else 'ready' end,
     finished_at = case when cancel_requested then now() end,
@@ -221,7 +221,7 @@ func (s *Store) Reap(ctx context.Context, p ReapParams) (ReapResult, error) {
 	var r ReapResult
 	for round := 0; round < p.MaxRounds; round++ {
 		var n int
-		err := s.DB.QueryRowContext(ctx, `
+		err := s.hotRow(ctx, `
 with x as (
   select id from jobs where status='running' and lease_expires_at <= clock_timestamp()
   order by lease_expires_at limit $1 for update skip locked),
@@ -248,7 +248,7 @@ select count(*) from u`, p.Batch, p.RetryBase.Seconds(), p.RetryCap.Seconds()).S
 		}
 	}
 	for round := 0; round < p.MaxRounds; round++ {
-		res, err := s.DB.ExecContext(ctx, `
+		res, err := s.hotExec(ctx, `
 update jobs set status='ready', updated_at=now() where id in (
   select id from jobs where status='scheduled' and run_at <= now() order by run_at limit $1 for update skip locked)`, p.Batch)
 		if err != nil {

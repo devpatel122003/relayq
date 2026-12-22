@@ -23,7 +23,7 @@ type Receipt struct {
 // the only thing standing between a retry and a duplicate.
 func (s *Store) WriteReceipt(ctx context.Context, l *Lease) (written bool, err error) {
 	var kind string
-	err = s.DB.QueryRowContext(ctx, `
+	err = s.hotRow(ctx, `
 with i as (
   insert into receipts(queue,key,job_id,attempt) values($1,$2,$3,$4)
   on conflict (queue,key) do nothing returning 1),

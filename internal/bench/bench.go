@@ -36,6 +36,7 @@ type Config struct {
 	Workers   []int
 	Pools     []int
 	Modes     []string // phased, concurrent
+	Prepared  []bool   // prepare hot-path statements (the default in the app)
 	Repeats   int
 	Warmup    int
 	Seed      int64
@@ -55,6 +56,7 @@ type Record struct {
 	Repeat     int     `json:"repeat"`
 	OrderIndex int     `json:"order_index"`
 	HandlerMS  int     `json:"handler_ms"`
+	Prepared   bool    `json:"prepared"`
 	EnqueueS   float64 `json:"enqueue_s,omitempty"`
 	EnqueueRPS float64 `json:"enqueue_rate,omitempty"`
 	DrainS     float64 `json:"drain_s,omitempty"`
@@ -112,6 +114,7 @@ func Main(ctx context.Context, args []string, stdout io.Writer, log *slog.Logger
 	timeout := fs.Duration("timeout", 15*time.Minute, "per-run limit")
 	out := fs.String("out", "bench-results", "directory for run folders")
 	label := fs.String("label", "", "name suffix for the run folder")
+	prepared := fs.String("prepared", "true", "true, false or true,false (A/B of prepared hot-path statements)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -122,6 +125,13 @@ func Main(ctx context.Context, args []string, stdout io.Writer, log *slog.Logger
 	}
 	if c.Pools, err = ints(*pools); err != nil {
 		return err
+	}
+	for _, v := range strings.Split(*prepared, ",") {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("bad --prepared value %q", v)
+		}
+		c.Prepared = append(c.Prepared, b)
 	}
 	for _, m := range strings.Split(*modes, ",") {
 		if m != "phased" && m != "concurrent" {
@@ -135,6 +145,7 @@ func Main(ctx context.Context, args []string, stdout io.Writer, log *slog.Logger
 type cfgKey struct {
 	mode          string
 	workers, pool int
+	prepared      bool
 }
 
 // Run executes the benchmark and writes meta.json, runs.jsonl and
@@ -170,14 +181,16 @@ func Run(ctx context.Context, c Config, argv []string, stdout io.Writer, log *sl
 	log.Info("bench", "dir", dir, "jobs", c.Jobs, "workers", c.Workers, "pools", c.Pools, "modes", c.Modes, "repeats", c.Repeats)
 
 	if c.Warmup > 0 {
-		r := one(ctx, url, c, cfgKey{"phased", c.Workers[len(c.Workers)-1], c.Pools[0]}, c.Warmup, 0, 0, log)
+		r := one(ctx, url, c, cfgKey{"phased", c.Workers[len(c.Workers)-1], c.Pools[0], c.Prepared[0]}, c.Warmup, 0, 0, log)
 		log.Info("warmup done (not recorded)", "drain_rate", int(r.DrainRPS), "error", r.Error)
 	}
 	var keys []cfgKey
 	for _, m := range c.Modes {
 		for _, p := range c.Pools {
 			for _, w := range c.Workers {
-				keys = append(keys, cfgKey{m, w, p})
+				for _, pr := range c.Prepared {
+					keys = append(keys, cfgKey{m, w, p, pr})
+				}
 			}
 		}
 	}
@@ -264,7 +277,7 @@ func collectMeta(ctx context.Context, s *store.Store, c Config, argv []string) m
 	return map[string]any{
 		"revision": cmdOut("git", "rev-parse", "HEAD"), "dirty": dirty != "" && dirty != "unknown",
 		"schema_version": store.LatestVersion(), "seed": c.Seed, "jobs": c.Jobs, "workers": c.Workers, "pools": c.Pools,
-		"modes": c.Modes, "repeats": c.Repeats, "warmup_jobs": c.Warmup, "handler_ms": c.HandlerMS,
+		"modes": c.Modes, "prepared": c.Prepared, "repeats": c.Repeats, "warmup_jobs": c.Warmup, "handler_ms": c.HandlerMS,
 		"hardware": map[string]any{"cpu": cpu, "logical_cpus": runtime.NumCPU(), "memory": mem, "os": runtime.GOOS + "/" + runtime.GOARCH},
 		"go":       runtime.Version(), "postgres": pg, "go_sum_sha256": sum, "command": strings.Join(argv, " "),
 		"started_at": time.Now().UTC().Format(time.RFC3339),
@@ -302,13 +315,13 @@ func rusage() float64 {
 }
 
 func one(ctx context.Context, url string, c Config, k cfgKey, n, rep, order int, log *slog.Logger) (r Record) {
-	r = Record{Mode: k.mode, Jobs: n, Workers: k.workers, Pool: k.pool, Repeat: rep, OrderIndex: order, HandlerMS: c.HandlerMS, Activity: map[string]int{}}
+	r = Record{Mode: k.mode, Jobs: n, Workers: k.workers, Pool: k.pool, Prepared: k.prepared, Repeat: rep, OrderIndex: order, HandlerMS: c.HandlerMS, Activity: map[string]int{}}
 	schema := store.RunSchema("bench")
 	r.RunID = schema
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 	app := "relayq-bench-" + schema[len(schema)-6:]
-	s, err := store.Open(ctx, url, store.Options{Schema: schema, MaxConns: k.pool, AppName: app})
+	s, err := store.Open(ctx, url, store.Options{Schema: schema, MaxConns: k.pool, AppName: app, NoPrepare: !k.prepared})
 	if err != nil {
 		r.Error = err.Error()
 		return
