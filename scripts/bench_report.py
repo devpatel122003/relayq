@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Build benchmark tables and SVG charts from raw bench run folders.
+
+Usage:
+    python3 scripts/bench_report.py bench/runs/<run-folder> [...]
+
+Reads meta.json, runs.jsonl and validation.json in each folder, refuses
+folders that failed validation, writes docs/bench/*.svg and replaces the text
+between the generated markers in BENCHMARKS.md and README.md. Numbers are
+never typed by hand: rerun this script after a new benchmark.
+Standard library only.
+"""
+import json
+import pathlib
+import statistics
+import sys
+from collections import defaultdict
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "docs" / "bench"
+BLUE, ORANGE = "#257de0", "#f47230"  # validated categorical slots 1 and 2 (light surface)
+INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
+
+
+def load(folder):
+    folder = pathlib.Path(folder).resolve()
+    meta = json.loads((folder / "meta.json").read_text())
+    runs = [json.loads(l) for l in (folder / "runs.jsonl").read_text().splitlines() if l.strip()]
+    val = json.loads((folder / "validation.json").read_text())
+    if not val.get("all_valid"):
+        sys.exit(f"{folder}: validation failed, refusing to report: {val.get('invalid')}")
+    return {"name": folder.name, "path": folder.relative_to(ROOT).as_posix(), "meta": meta, "runs": runs}
+
+
+def kind(run):
+    n = run["name"]
+    for k in ("smoke-1k", "prepare-ab", "pool-sweep-10k", "char-100k"):
+        if n.endswith(k):
+            return k
+    return "other"
+
+
+def groups(runs, keys):
+    g = defaultdict(list)
+    for r in runs:
+        g[tuple(r[k] for k in keys)].append(r)
+    return dict(sorted(g.items()))
+
+
+def stat(rs, field):
+    vals = [r[field] for r in rs if r.get(field) is not None]
+    if not vals:
+        return None
+    return {"median": statistics.median(vals), "min": min(vals), "max": max(vals), "n": len(vals)}
+
+
+def fmt(s, digits=0):
+    if s is None:
+        return "n/a"
+    f = f"{{:,.{digits}f}}"
+    return f"{f.format(s['median'])} ({f.format(s['min'])}–{f.format(s['max'])})"
+
+
+def hw(meta):
+    h = meta["hardware"]
+    return (f"{h['cpu']}, {h['logical_cpus']} logical CPUs, {h['memory']} RAM; {meta['go']}; "
+            f"{meta['postgres'].split(' on ')[0]} on the same machine")
+
+
+def provenance(run):
+    m = run["meta"]
+    dirty = f" (dirty: {m['dirty_files']})" if m.get("dirty_files") else (" (dirty tree, see [note](#note-on-dirty-tree))" if m["dirty"] else "")
+    return (f"Revision `{m['revision'][:12]}`{dirty}, schema v{m['schema_version']}, seed {m['seed']}, "
+            f"{m['repeats']} repeats in alternating order after a {m['warmup_jobs']}-job warmup. "
+            f"Raw data: [`{run['path']}`]({run['path']}/runs.jsonl).")
+
+
+# ---------- SVG ----------
+
+def nice_max(v):
+    """Smallest 1, 2, 2.5, 4, 5, 6 or 8 times a power of ten that is >= v."""
+    for mag in range(-3, 12):
+        for step in (1, 2, 2.5, 4, 5, 6, 8):
+            top = step * 10 ** mag
+            if top >= v:
+                return top
+    return v
+
+
+def line_chart(path, title, subtitle, series, xlabel, ylabel, xs, log_x=True):
+    """series: list of (label, color, [(x, median, min, max)])."""
+    W, H, L, R, T, B = 720, 400, 70, 130, 84, 56
+    pw, ph = W - L - R, H - T - B
+    ymax = nice_max(max(p[3] for _, _, pts in series for p in pts) * 1.05)
+    import math
+    def X(x):
+        if log_x:
+            lo, hi = math.log(xs[0]), math.log(xs[-1])
+            return L + (math.log(x) - lo) / (hi - lo) * pw
+        return L + (x - xs[0]) / (xs[-1] - xs[0]) * pw
+    def Y(y):
+        return T + ph - y / ymax * ph
+    o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" '
+         f'aria-labelledby="t d" font-family="system-ui, -apple-system, Segoe UI, sans-serif">',
+         f'<title id="t">{title}</title><desc id="d">{subtitle}</desc>',
+         f'<rect width="{W}" height="{H}" fill="#ffffff"/>',
+         f'<text x="{L}" y="26" font-size="16" font-weight="600" fill="{INK}">{title}</text>',
+         f'<text x="{L}" y="46" font-size="12" fill="{INK2}">{subtitle}</text>']
+    for i in range(6):
+        v = ymax * i / 5
+        y = Y(v)
+        o.append(f'<line x1="{L}" x2="{L+pw}" y1="{y:.1f}" y2="{y:.1f}" stroke="{GRID}"/>')
+        o.append(f'<text x="{L-8}" y="{y+4:.1f}" font-size="11" fill="{INK2}" text-anchor="end">{v:,.0f}</text>')
+    for x in xs:
+        o.append(f'<text x="{X(x):.1f}" y="{T+ph+18}" font-size="11" fill="{INK2}" text-anchor="middle">{x}</text>')
+    o.append(f'<line x1="{L}" x2="{L+pw}" y1="{T+ph}" y2="{T+ph}" stroke="{INK2}"/>')
+    o.append(f'<text x="{L+pw/2}" y="{H-12}" font-size="12" fill="{INK2}" text-anchor="middle">{xlabel}</text>')
+    o.append(f'<text transform="translate(16 {T+ph/2}) rotate(-90)" font-size="12" fill="{INK2}" text-anchor="middle">{ylabel}</text>')
+    for label, color, pts in series:
+        d = " ".join(f"{'M' if i == 0 else 'L'}{X(p[0]):.1f},{Y(p[1]):.1f}" for i, p in enumerate(pts))
+        o.append(f'<path d="{d}" fill="none" stroke="{color}" stroke-width="2"/>')
+        for x, med, lo, hi in pts:
+            o.append(f'<line x1="{X(x):.1f}" x2="{X(x):.1f}" y1="{Y(lo):.1f}" y2="{Y(hi):.1f}" stroke="{color}" stroke-width="1.5"/>')
+            o.append(f'<circle cx="{X(x):.1f}" cy="{Y(med):.1f}" r="4" fill="{color}" stroke="#ffffff" stroke-width="2"/>')
+    # Direct labels at line ends, pushed apart so they never overlap.
+    ends = sorted(((Y(pts[-1][1]) + 4, X(pts[-1][0]) + 10, label) for label, _, pts in series), reverse=True)
+    last = None
+    for y, x, label in ends:
+        if last is not None and last - y < 15:
+            y = last - 15
+        last = y
+        o.append(f'<text x="{x:.1f}" y="{y:.1f}" font-size="12" fill="{INK}">{label}</text>')
+    # legend (identity never by color alone: labels at line ends + legend)
+    ly, lx = 68, L
+    for label, color, _ in (series if len(series) > 1 else []):
+        o.append(f'<rect x="{lx:.0f}" y="{ly-5}" width="12" height="3" fill="{color}"/>')
+        o.append(f'<text x="{lx+16:.0f}" y="{ly}" font-size="11" fill="{INK2}">{label}</text>')
+        lx += 16 + 7 * len(label) + 18
+    o.append(f'<text x="{L}" y="{H-12}" font-size="10" fill="{INK2}">dot = median, whisker = min–max</text>')
+    o.append("</svg>")
+    path.write_text("\n".join(o) + "\n")
+
+
+def bar_chart(path, title, subtitle, bars, ylabel):
+    """bars: list of (group, label, color, median, min, max)."""
+    W, H, L, R, T, B = 720, 360, 70, 30, 64, 70
+    pw, ph = W - L - R, H - T - B
+    ymax = nice_max(max(b[5] for b in bars) * 1.05)
+    def Y(y):
+        return T + ph - y / ymax * ph
+    o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" '
+         f'aria-labelledby="t d" font-family="system-ui, -apple-system, Segoe UI, sans-serif">',
+         f'<title id="t">{title}</title><desc id="d">{subtitle}</desc>',
+         f'<rect width="{W}" height="{H}" fill="#ffffff"/>',
+         f'<text x="{L}" y="26" font-size="16" font-weight="600" fill="{INK}">{title}</text>',
+         f'<text x="{L}" y="46" font-size="12" fill="{INK2}">{subtitle}</text>']
+    for i in range(6):
+        v = ymax * i / 5
+        o.append(f'<line x1="{L}" x2="{L+pw}" y1="{Y(v):.1f}" y2="{Y(v):.1f}" stroke="{GRID}"/>')
+        o.append(f'<text x="{L-8}" y="{Y(v)+4:.1f}" font-size="11" fill="{INK2}" text-anchor="end">{v:,.0f}</text>')
+    gnames = list(dict.fromkeys(b[0] for b in bars))
+    slot = pw / len(gnames)
+    bw = min(56, slot / 3)
+    for gi, g in enumerate(gnames):
+        members = [b for b in bars if b[0] == g]
+        x0 = L + gi * slot + slot / 2 - (len(members) * (bw + 2)) / 2
+        for mi, (_, label, color, med, lo, hi) in enumerate(members):
+            x = x0 + mi * (bw + 2)
+            y = Y(med)
+            o.append(f'<path d="M{x:.1f},{T+ph} V{y+4:.1f} q0,-4 4,-4 h{bw-8:.1f} q4,0 4,4 V{T+ph} Z" fill="{color}"/>')
+            cx = x + bw / 2
+            o.append(f'<line x1="{cx:.1f}" x2="{cx:.1f}" y1="{Y(lo):.1f}" y2="{Y(hi):.1f}" stroke="{INK}" stroke-width="1.5"/>')
+            o.append(f'<text x="{cx:.1f}" y="{Y(hi)-6:.1f}" font-size="11" fill="{INK}" text-anchor="middle">{med:,.0f}</text>')
+            o.append(f'<text x="{cx:.1f}" y="{T+ph+16}" font-size="11" fill="{INK2}" text-anchor="middle">{label}</text>')
+        o.append(f'<text x="{L+gi*slot+slot/2:.1f}" y="{T+ph+36}" font-size="12" fill="{INK}" text-anchor="middle">{g}</text>')
+    o.append(f'<line x1="{L}" x2="{L+pw}" y1="{T+ph}" y2="{T+ph}" stroke="{INK2}"/>')
+    o.append(f'<text transform="translate(16 {T+ph/2}) rotate(-90)" font-size="12" fill="{INK2}" text-anchor="middle">{ylabel}</text>')
+    o.append(f'<text x="{L}" y="{H-10}" font-size="10" fill="{INK2}">bar = median, whisker = min–max</text>')
+    o.append("</svg>")
+    path.write_text("\n".join(o) + "\n")
+
+
+# ---------- sections ----------
+
+def section_smoke(run):
+    rs = run["runs"]
+    jobs = rs[0]["jobs"]
+    out = [f"### {jobs:,} jobs: 1 to 32 workers, pool of 12 connections", "", provenance(run), "",
+           "| Workers | Drain rate, jobs/s (phased) | End-to-end rate, jobs/s (concurrent) | Enqueue rate, jobs/s (concurrent) "
+           "| Queue wait p50 / p95 ms (concurrent) | Pool waits (concurrent) | Machine CPU busy % (concurrent) |",
+           "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    ph = groups([r for r in rs if r["mode"] == "phased"], ["workers"])
+    co = groups([r for r in rs if r["mode"] == "concurrent"], ["workers"])
+    for (w,), prs in ph.items():
+        crs = co.get((w,), [])
+        p95 = stat(crs, "wait_p95_ms")
+        out.append(f"| {w} | {fmt(stat(prs,'drain_rate'))} | {fmt(stat(crs,'e2e_rate'))} | {fmt(stat(crs,'enqueue_rate'))} "
+                   f"| {fmt(stat(crs,'wait_p50_ms'),1)} / {fmt(p95,1)} | {fmt(stat(crs,'pool_wait_count'))} | {fmt(stat(crs,'machine_busy_pct'))} |")
+    out.append("")
+    out.append("Cells show median (min–max) over the repeats. Every run reconciled all accepted IDs to `succeeded` with one receipt each, zero lease expiries and zero retries.")
+    return out, ph, co
+
+
+def section_char(run):
+    rs = run["runs"]
+    g = groups(rs, ["workers"])
+    jobs = rs[0]["jobs"]
+    out = [f"### {jobs:,} jobs: characterization, phased mode, pool of 12", "", provenance(run), "",
+           "| Workers | Enqueue rate, jobs/s | Drain rate, jobs/s | Drain time, s | Backlog wait p50 / p99 s | Pool waits | Machine CPU busy % | Lease expiries | Retries |",
+           "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for (w,), rr in g.items():
+        p50 = stat(rr, "wait_p50_ms"); p99 = stat(rr, "wait_p99_ms")
+        s50 = {k: (v / 1000 if k != "n" else v) for k, v in p50.items()} if p50 else None
+        s99 = {k: (v / 1000 if k != "n" else v) for k, v in p99.items()} if p99 else None
+        out.append(f"| {w} | {fmt(stat(rr,'enqueue_rate'))} | {fmt(stat(rr,'drain_rate'))} | {fmt(stat(rr,'drain_s'),1)} "
+                   f"| {fmt(s50,1)} / {fmt(s99,1)} | {fmt(stat(rr,'pool_wait_count'))} | {fmt(stat(rr,'machine_busy_pct'))} "
+                   f"| {sum(r['lease_expired'] for r in rr)} | {sum(r['retries'] for r in rr)} |")
+    out += ["", "In phased mode every job is enqueued before workers start, so \"backlog wait\" is mostly position in a 100,000-job queue, not scheduling delay."]
+    return out, g
+
+
+def section_pool(run):
+    rs = run["runs"]
+    g = groups(rs, ["pool"])
+    out = [f"### {rs[0]['jobs']:,} jobs: {rs[0]['workers']} workers, pool size varied", "", provenance(run), "",
+           "| Pool size | Drain rate, jobs/s | Pool waits | Pool wait total, ms | Machine CPU busy % |", "| ---: | ---: | ---: | ---: | ---: |"]
+    for (p,), rr in g.items():
+        out.append(f"| {p} | {fmt(stat(rr,'drain_rate'))} | {fmt(stat(rr,'pool_wait_count'))} | {fmt(stat(rr,'pool_wait_ms'))} | {fmt(stat(rr,'machine_busy_pct'))} |")
+    return out, g
+
+
+def section_ab(run):
+    rs = run["runs"]
+    g = groups(rs, ["workers", "prepared"])
+    out = [f"### Prepared vs unprepared hot-path statements, {rs[0]['jobs']:,} jobs", "", provenance(run), "",
+           "| Workers | Unprepared drain, jobs/s | Prepared drain, jobs/s | Ratio of medians |", "| ---: | ---: | ---: | ---: |"]
+    for w in sorted({k[0] for k in g}):
+        a, b = stat(g[(w, False)], "drain_rate"), stat(g[(w, True)], "drain_rate")
+        out.append(f"| {w} | {fmt(a)} | {fmt(b)} | {b['median']/a['median']:.2f}x |")
+    return out, g
+
+
+def replace_block(path, name, body):
+    text = path.read_text()
+    begin, end = f"<!-- {name}:begin -->", f"<!-- {name}:end -->"
+    if begin not in text:
+        sys.exit(f"{path}: missing {begin}")
+    head, rest = text.split(begin, 1)
+    _, tail = rest.split(end, 1)
+    path.write_text(head + begin + "\n" + body.rstrip() + "\n" + end + tail)
+
+
+def main(folders):
+    runs = {kind(r): r for r in map(load, folders)}
+    OUT.mkdir(parents=True, exist_ok=True)
+    md = ["_Generated by `scripts/bench_report.py` from the raw files linked in each section. Do not edit by hand._", ""]
+    any_run = next(iter(runs.values()))
+    md += [f"Hardware: {hw(any_run['meta'])}.", ""]
+    headline = []
+    charts = []
+    if "smoke-1k" in runs:
+        s, ph, co = section_smoke(runs["smoke-1k"])
+        md += s + ["", "![Throughput vs workers, 1,000 jobs](docs/bench/throughput-1k.svg)", ""]
+        xs = [k[0] for k in ph]
+        line_chart(OUT / "throughput-1k.svg", "Throughput vs worker count (1,000 jobs, pool 12)",
+                   f"{runs['smoke-1k']['meta']['repeats']} repeats per point on {runs['smoke-1k']['meta']['hardware']['logical_cpus']} CPUs; PostgreSQL on the same machine",
+                   [("drain (phased)", BLUE, [(k[0],) + tuple(stat(v, 'drain_rate')[f] for f in ('median', 'min', 'max')) for k, v in ph.items()]),
+                    ("end-to-end", ORANGE, [(k[0],) + tuple(stat(v, 'e2e_rate')[f] for f in ('median', 'min', 'max')) for k, v in co.items()])],
+                   "workers (log scale)", "jobs per second", xs)
+        md += ["![Queue wait vs workers, 1,000 jobs, concurrent mode](docs/bench/queue-wait-1k.svg)", ""]
+        line_chart(OUT / "queue-wait-1k.svg", "Queue wait vs worker count (1,000 jobs, concurrent mode)",
+                   "claim time minus due time; enqueue outpaces drain, so this includes backlog",
+                   [("p50", BLUE, [(k[0],) + tuple(stat(v, 'wait_p50_ms')[f] for f in ('median', 'min', 'max')) for k, v in co.items()]),
+                    ("p95", ORANGE, [(k[0],) + tuple(stat(v, 'wait_p95_ms')[f] for f in ('median', 'min', 'max')) for k, v in co.items()])],
+                   "workers (log scale)", "milliseconds", xs)
+        charts.append("![Queue wait p50 and p95 vs worker count, 1,000 jobs](docs/bench/queue-wait-1k.svg)")
+    if "char-100k" in runs:
+        s, g = section_char(runs["char-100k"])
+        md += s + ["", "![Drain rate vs workers, 100,000 jobs](docs/bench/throughput-100k.svg)", ""]
+        xs = [k[0] for k in g]
+        line_chart(OUT / "throughput-100k.svg", "Drain rate vs worker count (100,000 jobs, pool 12)",
+                   f"{runs['char-100k']['meta']['repeats']} repeats per point; phased mode (all jobs enqueued first)",
+                   [("drain (phased)", BLUE, [(k[0],) + tuple(stat(v, 'drain_rate')[f] for f in ('median', 'min', 'max')) for k, v in g.items()])],
+                   "workers (log scale)", "jobs per second", xs)
+        charts.insert(0, "![Drain rate vs worker count, 100,000 jobs](docs/bench/throughput-100k.svg)")
+        one = stat(g[(xs[0],)], "drain_rate")
+        rest = ", ".join(f"{w}: {stat(g[(w,)], 'drain_rate')['median']:,.0f}" for w in xs[1:])
+        headline.append(f"| 100,000 jobs, phased drain, median jobs/s by worker count | {xs[0]} worker: {one['median']:,.0f} | {rest} "
+                        f"| [raw]({runs['char-100k']['path']}/runs.jsonl) |")
+    if "pool-sweep-10k" in runs:
+        s, g = section_pool(runs["pool-sweep-10k"])
+        md += s + ["", "![Drain rate vs pool size](docs/bench/pool-sweep.svg)", ""]
+        xs = [k[0] for k in g]
+        line_chart(OUT / "pool-sweep.svg", f"Drain rate vs connection pool size ({runs['pool-sweep-10k']['runs'][0]['workers']} workers)",
+                   f"{runs['pool-sweep-10k']['runs'][0]['jobs']:,} jobs, {runs['pool-sweep-10k']['meta']['repeats']} repeats per point",
+                   [("drain (phased)", BLUE, [(k[0],) + tuple(stat(v, 'drain_rate')[f] for f in ('median', 'min', 'max')) for k, v in g.items()])],
+                   "pool size (log scale)", "jobs per second", xs)
+    if "prepare-ab" in runs:
+        s, g = section_ab(runs["prepare-ab"])
+        md += s + ["", "![Prepared vs unprepared statements](docs/bench/prepare-ab.svg)", ""]
+        bars = []
+        for w in sorted({k[0] for k in g}):
+            for prep, label, color in ((False, "unprepared", ORANGE), (True, "prepared", BLUE)):
+                st = stat(g[(w, prep)], "drain_rate")
+                bars.append((f"{w} worker{'s' if w > 1 else ''}", label, color, st["median"], st["min"], st["max"]))
+        bar_chart(OUT / "prepare-ab.svg", "Prepared hot-path statements, drain rate",
+                  f"{runs['prepare-ab']['runs'][0]['jobs']:,} jobs, {runs['prepare-ab']['meta']['repeats']} repeats each, alternating order, pool 12",
+                  bars, "jobs per second")
+        for w in sorted({k[0] for k in g}):
+            a, b = stat(g[(w, False)], "drain_rate"), stat(g[(w, True)], "drain_rate")
+            headline.append(f"| Prepared vs unprepared, {w} worker{'s' if w > 1 else ''} | {a['median']:,.0f} jobs/s | {b['median']:,.0f} jobs/s "
+                            f"({b['median']/a['median']:.2f}x) | [raw]({runs['prepare-ab']['path']}/runs.jsonl) |")
+    replace_block(ROOT / "BENCHMARKS.md", "generated", "\n".join(md))
+    if headline:
+        replace_block(ROOT / "README.md", "bench-headline", "\n".join(
+            ["| Measurement | Baseline | Result | Data |", "| --- | ---: | ---: | --- |"] + headline +
+            ["", f"Local runs on {hw(any_run['meta'])}. Not a production deployment. Method and caveats: [BENCHMARKS.md](BENCHMARKS.md)."] +
+            ([""] + charts if charts else [])))
+    print("wrote", ", ".join(sorted(p.name for p in OUT.glob("*.svg"))))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    main(sys.argv[1:])

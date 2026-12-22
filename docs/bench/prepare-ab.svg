@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 360" width="720" height="360" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<title id="t">Prepared hot-path statements, drain rate</title><desc id="d">3,000 jobs, 5 repeats each, alternating order, pool 12</desc>
+<rect width="720" height="360" fill="#ffffff"/>
+<text x="70" y="26" font-size="16" font-weight="600" fill="#191919">Prepared hot-path statements, drain rate</text>
+<text x="70" y="46" font-size="12" fill="#666666">3,000 jobs, 5 repeats each, alternating order, pool 12</text>
+<line x1="70" x2="690" y1="290.0" y2="290.0" stroke="#e6e6e6"/>
+<text x="62" y="294.0" font-size="11" fill="#666666" text-anchor="end">0</text>
+<line x1="70" x2="690" y1="244.8" y2="244.8" stroke="#e6e6e6"/>
+<text x="62" y="248.8" font-size="11" fill="#666666" text-anchor="end">1,000</text>
+<line x1="70" x2="690" y1="199.6" y2="199.6" stroke="#e6e6e6"/>
+<text x="62" y="203.6" font-size="11" fill="#666666" text-anchor="end">2,000</text>
+<line x1="70" x2="690" y1="154.4" y2="154.4" stroke="#e6e6e6"/>
+<text x="62" y="158.4" font-size="11" fill="#666666" text-anchor="end">3,000</text>
+<line x1="70" x2="690" y1="109.2" y2="109.2" stroke="#e6e6e6"/>
+<text x="62" y="113.2" font-size="11" fill="#666666" text-anchor="end">4,000</text>
+<line x1="70" x2="690" y1="64.0" y2="64.0" stroke="#e6e6e6"/>
+<text x="62" y="68.0" font-size="11" fill="#666666" text-anchor="end">5,000</text>
+<path d="M167.0,290 V274.3 q0,-4 4,-4 h48.0 q4,0 4,4 V290 Z" fill="#f47230"/>
+<line x1="195.0" x2="195.0" y1="272.3" y2="265.1" stroke="#191919" stroke-width="1.5"/>
+<text x="195.0" y="259.1" font-size="11" fill="#191919" text-anchor="middle">437</text>
+<text x="195.0" y="306" font-size="11" fill="#666666" text-anchor="middle">unprepared</text>
+<path d="M225.0,290 V242.8 q0,-4 4,-4 h48.0 q4,0 4,4 V290 Z" fill="#257de0"/>
+<line x1="253.0" x2="253.0" y1="252.7" y2="235.2" stroke="#191919" stroke-width="1.5"/>
+<text x="253.0" y="229.2" font-size="11" fill="#191919" text-anchor="middle">1,133</text>
+<text x="253.0" y="306" font-size="11" fill="#666666" text-anchor="middle">prepared</text>
+<text x="225.0" y="326" font-size="12" fill="#191919" text-anchor="middle">1 worker</text>
+<path d="M477.0,290 V222.5 q0,-4 4,-4 h48.0 q4,0 4,4 V290 Z" fill="#f47230"/>
+<line x1="505.0" x2="505.0" y1="224.5" y2="198.6" stroke="#191919" stroke-width="1.5"/>
+<text x="505.0" y="192.6" font-size="11" fill="#191919" text-anchor="middle">1,581</text>
+<text x="505.0" y="306" font-size="11" fill="#666666" text-anchor="middle">unprepared</text>
+<path d="M535.0,290 V163.9 q0,-4 4,-4 h48.0 q4,0 4,4 V290 Z" fill="#257de0"/>
+<line x1="563.0" x2="563.0" y1="171.4" y2="104.3" stroke="#191919" stroke-width="1.5"/>
+<text x="563.0" y="98.3" font-size="11" fill="#191919" text-anchor="middle">2,879</text>
+<text x="563.0" y="306" font-size="11" fill="#666666" text-anchor="middle">prepared</text>
+<text x="535.0" y="326" font-size="12" fill="#191919" text-anchor="middle">10 workers</text>
+<line x1="70" x2="690" y1="290" y2="290" stroke="#666666"/>
+<text transform="translate(16 177.0) rotate(-90)" font-size="12" fill="#666666" text-anchor="middle">jobs per second</text>
+<text x="70" y="350" font-size="10" fill="#666666">bar = median, whisker = min–max</text>
+</svg>

@@ -1,0 +1,17 @@
+$ DISPOSABLE=yes sh demo.sh
+reset schema relayq_demo to version 2
+== enqueued job 1; worker 1 will exit right after writing the receipt
+demo: crashing at after-receipt (job 1 attempt 1)
+== worker 1 is gone; its lease (2s) must expire before anyone else can take the job
+== timeline
+job 1  demo/order-1797906223  status=succeeded  attempts=2  receipts=1
+  +  0.000s             enqueued
+  +  0.012s  attempt 1  claimed by vm-16607-49ad
+  +  0.014s  attempt 1  receipt written
+  +  2.166s  attempt 1  lease expired (next: scheduled)
+  +  3.120s  attempt 2  claimed by vm-16617-14a9
+  +  3.122s  attempt 2  receipt already existed (insert skipped)
+  +  3.123s  attempt 2  succeeded
+receipt: demo/order-1797906223 written by attempt 1
+1 succeeded 2
+{"by_status":{"succeeded":1},"total":1}

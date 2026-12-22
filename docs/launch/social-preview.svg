@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="t d">
+  <title id="t">RelayQ</title>
+  <desc id="d">RelayQ: background jobs on PostgreSQL that survive a crashed worker. Excerpt of the crash demo timeline: two attempts, one receipt.</desc>
+  <rect width="1280" height="640" fill="#f7f7f5"/>
+  <text x="72" y="128" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="72" font-weight="700" fill="#17181a">RelayQ</text>
+  <text x="72" y="192" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="32" fill="#55595f">Background jobs on PostgreSQL that survive a crashed worker</text>
+  <rect x="72" y="244" width="1136" height="300" rx="12" fill="#111214"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" fill="#e6e6e6">
+    <text x="104" y="296">job 1  status=succeeded  attempts=2  receipts=1</text>
+    <text x="104" y="340">+ 0.014s  attempt 1  receipt written</text>
+    <text x="104" y="384">+ 2.166s  attempt 1  <tspan fill="#ff8a80">lease expired</tspan></text>
+    <text x="104" y="428">+ 3.120s  attempt 2  claimed by another worker</text>
+    <text x="104" y="472">+ 3.122s  attempt 2  <tspan fill="#ffcc80">receipt already existed (insert skipped)</tspan></text>
+    <text x="104" y="516">+ 3.123s  attempt 2  <tspan fill="#a5d6a7">succeeded</tspan></text>
+  </g>
+  <text x="72" y="596" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="26" fill="#17181a">Go · PostgreSQL 16 · leases with fencing tokens · audited retries</text>
+</svg>

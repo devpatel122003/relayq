@@ -1,59 +1,236 @@
 # RelayQ measurements
 
-All three worker counts completed 1,000 jobs each with 1,000 receipts and zero retries. The separate crash demo needed two attempts for one receipt.
+All numbers below come from `relayq bench` runs on one local machine. They
+describe this implementation on this hardware, not a production deployment.
 
-Run `DISPOSABLE=yes go run . bench` after setup. PostgreSQL 16.2, Go 1.27.5. Deterministic integer keys 1–1000 per run, 1/4/10 workers, 12 database connections maximum. No warmup. Rate excludes enqueue. Pool wait is cumulative. The optional 100k load is pending.
+## Method
 
-One measured pass per configuration on shared Linux x86-64, AMD EPYC 9V74 with a two-CPU quota. Python 3.12.14 where used. Other tests ran concurrently, so latency is illustrative. No Git revision was created. Source bundle SHA-256 (ordered inputs excluding results and generated documentation) is `9006288429400f6c323927bfb077a4f361595ec1fcfed138de39df97a0fd2bdd`.
+- **What a job does.** The demo handler: one `INSERT ... ON CONFLICT DO NOTHING`
+  into `receipts` plus its audit event. Per job the database sees a claim
+  statement, the receipt statement and a completion statement (each its own
+  transaction), so this measures queue overhead, not handler work.
+- **Isolation.** Each run creates a fresh `relayq_bench_<random>` schema,
+  migrates it, runs, and drops it. Workers run inside the bench process;
+  PostgreSQL 16 runs on the same machine.
+- **Phased mode.** Enqueue every job (batched `INSERT`, 500 rows per statement,
+  timed as the *enqueue rate*), then start workers and time until every job
+  has succeeded (*drain rate*). Setup and enqueue are excluded from the drain
+  time.
+- **Concurrent mode.** Start workers, then enqueue in batches of 100 as fast as
+  possible. *End-to-end rate* is jobs divided by the time from the first
+  enqueue to the last success.
+- **Repeats and order.** Every configuration runs the stated number of times.
+  Odd repeats run the configurations in reverse order so slow drift of the
+  machine does not favour one end of the sweep. A warmup run is discarded.
+- **Validation.** After each run, every job ID the enqueue returned must be
+  `succeeded`, receipts must equal jobs, and total attempts must equal jobs
+  plus retries. A run that fails this is marked invalid, and the report script
+  refuses to use a folder containing one.
+- **Recorded per run** (`runs.jsonl`): rates, wall times, connection-pool wait
+  count and duration (deltas of Go's `sql.DBStats` during the timed phase),
+  lease expiries, retries, stale acknowledgements, queue wait p50/p95/p99 from
+  `job_attempts` (p95 only with at least 20 samples, p99 with at least 100),
+  CPU seconds of the bench process, whole-machine busy CPU from `/proc/stat`,
+  and `pg_stat_activity` samples of the run's backends every 50 ms grouped by
+  state and wait event. `meta.json` holds revision, dirty flag, schema
+  version, seed, hardware, Go and PostgreSQL versions, `go.sum` hash, the exact
+  command and units.
+- **Reporting.** `python3 scripts/bench_report.py <folders>` rebuilds the
+  tables and charts below from the raw files. Nothing in the generated block is
+  typed by hand.
 
-[Full machine-readable output](results.jsonl) contains 3 records. The first three records follow.
+Reproduce (about 30 minutes on a 4-CPU machine):
 
-```json
-[
-  {
-    "age": 0,
-    "completed": 1000,
-    "dead": 0,
-    "expired": 0,
-    "p95_seconds": 3.6872547,
-    "pool_wait_ns": 0,
-    "rate": 264.6882537493489,
-    "ready": 0,
-    "receipts": 1000,
-    "retries": 0,
-    "running": 0,
-    "total": 1000,
-    "workers": 1
-  },
-  {
-    "age": 0,
-    "completed": 1000,
-    "dead": 0,
-    "expired": 0,
-    "p95_seconds": 1.7531914999999998,
-    "pool_wait_ns": 0,
-    "rate": 554.0439494454265,
-    "ready": 0,
-    "receipts": 1000,
-    "retries": 0,
-    "running": 0,
-    "total": 1000,
-    "workers": 4
-  },
-  {
-    "age": 0,
-    "completed": 1000,
-    "dead": 0,
-    "expired": 0,
-    "p95_seconds": 1.0937424,
-    "pool_wait_ns": 0,
-    "rate": 803.1641661098089,
-    "ready": 0,
-    "receipts": 1000,
-    "retries": 0,
-    "running": 0,
-    "total": 1000,
-    "workers": 10
-  }
-]
+```bash
+eval "$(sh scripts/local-pg.sh env)"   # after: sh scripts/local-pg.sh start
+export RELAYQ_DISPOSABLE=yes
+go build -o relayq-bench .
+./relayq-bench bench --jobs 1000   --workers 1,4,10,16,32 --pool 12 --modes phased,concurrent --repeats 5 --warmup 500 --label smoke-1k
+./relayq-bench bench --jobs 3000   --workers 1,10 --pool 12 --prepared true,false --repeats 5 --warmup 500 --label prepare-ab
+./relayq-bench bench --jobs 10000  --workers 16 --pool 4,8,16,32 --repeats 5 --warmup 500 --label pool-sweep-10k
+./relayq-bench bench --jobs 100000 --workers 1,4,10,16,32 --pool 12 --repeats 5 --warmup 1000 --timeout 30m --label char-100k
+python3 scripts/bench_report.py bench-results/*
 ```
+
+## Results
+
+<!-- generated:begin -->
+_Generated by `scripts/bench_report.py` from the raw files linked in each section. Do not edit by hand._
+
+Hardware: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 logical CPUs, 16473128 kB RAM; go1.27.5; PostgreSQL 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1) on the same machine.
+
+### 1,000 jobs: 1 to 32 workers, pool of 12 connections
+
+Revision `22670a7ec980` (dirty tree, see [note](#note-on-dirty-tree)), schema v2, seed 1, 5 repeats in alternating order after a 500-job warmup. Raw data: [`bench/runs/20261222T015952Z-22670a7ec980-smoke-1k`](bench/runs/20261222T015952Z-22670a7ec980-smoke-1k/runs.jsonl).
+
+| Workers | Drain rate, jobs/s (phased) | End-to-end rate, jobs/s (concurrent) | Enqueue rate, jobs/s (concurrent) | Queue wait p50 / p95 ms (concurrent) | Pool waits (concurrent) | Machine CPU busy % (concurrent) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 889 (833–1,103) | 951 (829–957) | 55,081 (47,909–57,834) | 510.6 (472.7–594.0) / 982.3 (976.2–1,129.9) | 0 (0–0) | 30 (27–30) |
+| 4 | 2,279 (2,032–2,590) | 2,311 (2,030–2,409) | 36,398 (29,337–41,608) | 209.3 (203.9–251.5) / 380.7 (367.7–435.4) | 0 (0–0) | 68 (66–68) |
+| 10 | 2,822 (2,592–3,002) | 2,800 (2,595–2,943) | 21,579 (19,059–26,700) | 170.8 (161.2–196.9) / 301.3 (277.8–324.1) | 0 (0–0) | 78 (76–80) |
+| 16 | 2,949 (2,658–3,067) | 2,801 (2,542–2,868) | 16,070 (12,263–20,831) | 172.9 (163.0–182.5) / 283.0 (272.2–295.5) | 3,014 (2,992–3,026) | 79 (75–80) |
+| 32 | 2,754 (2,547–2,953) | 2,843 (2,455–2,969) | 11,584 (9,399–12,655) | 143.6 (127.2–177.2) / 240.8 (228.1–298.4) | 3,074 (3,071–3,082) | 77 (76–79) |
+
+Cells show median (min–max) over the repeats. Every run reconciled all accepted IDs to `succeeded` with one receipt each, zero lease expiries and zero retries.
+
+![Throughput vs workers, 1,000 jobs](docs/bench/throughput-1k.svg)
+
+![Queue wait vs workers, 1,000 jobs, concurrent mode](docs/bench/queue-wait-1k.svg)
+
+### 100,000 jobs: characterization, phased mode, pool of 12
+
+Revision `22670a7ec980` (dirty tree, see [note](#note-on-dirty-tree)), schema v2, seed 1, 5 repeats in alternating order after a 1000-job warmup. Raw data: [`bench/runs/20261222T020220Z-22670a7ec980-char-100k`](bench/runs/20261222T020220Z-22670a7ec980-char-100k/runs.jsonl).
+
+| Workers | Enqueue rate, jobs/s | Drain rate, jobs/s | Drain time, s | Backlog wait p50 / p99 s | Pool waits | Machine CPU busy % | Lease expiries | Retries |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 97,720 (90,621–102,493) | 901 (847–1,147) | 111.0 (87.1–118.0) | 48.8 (42.9–59.5) / 110.0 (86.3–116.7) | 0 (0–0) | 28 (27–29) | 0 | 0 |
+| 4 | 97,514 (94,843–102,862) | 2,835 (2,204–2,987) | 35.3 (33.5–45.4) | 17.2 (16.3–23.5) / 34.9 (33.1–44.9) | 0 (0–0) | 68 (67–70) | 0 | 0 |
+| 10 | 95,773 (94,543–98,460) | 3,155 (2,696–3,526) | 31.7 (28.4–37.1) | 14.4 (12.8–15.9) / 31.2 (28.1–36.6) | 0 (0–0) | 76 (76–79) | 0 | 0 |
+| 16 | 96,633 (93,663–99,000) | 3,335 (3,133–3,431) | 30.0 (29.1–31.9) | 14.6 (14.2–14.9) / 29.6 (28.9–31.5) | 298,299 (298,240–298,851) | 78 (77–79) | 0 | 0 |
+| 32 | 97,584 (93,015–102,173) | 3,443 (3,167–4,162) | 29.0 (24.0–31.6) | 13.9 (12.3–14.4) / 28.7 (23.8–31.2) | 300,147 (300,112–300,157) | 77 (77–77) | 0 | 0 |
+
+In phased mode every job is enqueued before workers start, so "backlog wait" is mostly position in a 100,000-job queue, not scheduling delay.
+
+![Drain rate vs workers, 100,000 jobs](docs/bench/throughput-100k.svg)
+
+### 10,000 jobs: 16 workers, pool size varied
+
+Revision `22670a7ec980` (dirty tree, see [note](#note-on-dirty-tree)), schema v2, seed 1, 5 repeats in alternating order after a 500-job warmup. Raw data: [`bench/runs/20261222T020126Z-22670a7ec980-pool-sweep-10k`](bench/runs/20261222T020126Z-22670a7ec980-pool-sweep-10k/runs.jsonl).
+
+| Pool size | Drain rate, jobs/s | Pool waits | Pool wait total, ms | Machine CPU busy % |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 3,330 (3,131–3,374) | 30,045 (30,039–30,047) | 36,050 (35,601–38,331) | 66 (65–66) |
+| 8 | 3,997 (3,482–4,274) | 30,028 (30,025–30,038) | 20,274 (18,955–23,270) | 73 (71–74) |
+| 16 | 4,407 (4,119–4,872) | 150 (108–215) | 31 (21–42) | 77 (76–78) |
+| 32 | 4,323 (4,218–4,794) | 0 (0–0) | 0 (0–0) | 77 (76–78) |
+
+![Drain rate vs pool size](docs/bench/pool-sweep.svg)
+
+### Prepared vs unprepared hot-path statements, 3,000 jobs
+
+Revision `22670a7ec980` (dirty tree, see [note](#note-on-dirty-tree)), schema v2, seed 1, 5 repeats in alternating order after a 500-job warmup. Raw data: [`bench/runs/20261222T020021Z-22670a7ec980-prepare-ab`](bench/runs/20261222T020021Z-22670a7ec980-prepare-ab/runs.jsonl).
+
+| Workers | Unprepared drain, jobs/s | Prepared drain, jobs/s | Ratio of medians |
+| ---: | ---: | ---: | ---: |
+| 1 | 437 (393–550) | 1,133 (825–1,212) | 2.60x |
+| 10 | 1,581 (1,449–2,022) | 2,879 (2,624–4,109) | 1.82x |
+
+![Prepared vs unprepared statements](docs/bench/prepare-ab.svg)
+<!-- generated:end -->
+
+## Finding the bottleneck before changing anything
+
+The first version of this branch drained about 500 jobs/s with one worker,
+while the original single-file version managed about 1,466 jobs/s on the same
+machine ([baseline](docs/evidence/baseline.md)). The new version does more
+per job (attempt rows, audit events), but the gap was larger than the extra
+writes explained. Measurements, in order:
+
+1. `pg_stat_activity` samples showed backends mostly `idle` waiting on the
+   client (`Client/ClientRead`), so the server was not the busy side.
+2. `pg_stat_statements`: server execution was 0.08 to 0.16 ms per statement,
+   about 1.1 s of a 7.8 s, 3,000-job drain.
+3. `pg_test_fsync`: 43 µs per flush. Turning `synchronous_commit` off as a
+   diagnostic raised throughput by only about 15%, so commit flushing was not
+   it.
+4. Timing each statement from the client: claim 0.81 ms, receipt 0.53 ms,
+   complete 0.69 ms, against 0.085 ms for `select 1`.
+5. `pg_stat_statements.track_planning`: the claim statement spent 0.17 ms
+   **planning** for 0.15 ms executing. lib/pq sends parameterized statements
+   unnamed, so every call is re-planned and pays an extra Parse/Describe
+   round trip.
+
+The fix was to prepare the hot-path statements once per pooled connection
+(`internal/store/store.go`, `Store.stmt`). No schema change was needed. The
+benchmark keeps a `--prepared false` switch so the effect stays measurable;
+see the A/B table above. The diagnostic runs (steps 1 to 5) were ad hoc and
+are described here rather than kept as artifacts. `pg_stat_statements` was
+turned off again before the recorded runs.
+
+## Why scaling flattens
+
+<!-- analysis:begin -->
+These points come from the 100,000-job table plus the `pg_stat_activity`
+samples and process CPU in the same `runs.jsonl` (fields `activity_samples`,
+`client_cpu_s`, `machine_busy_pct`). Each sample is one bench backend's state
+and wait event, taken every 50 ms; percentages are shares of all samples for
+that worker count.
+
+**One worker is bound by round trips.** At 901 jobs/s a job takes about
+1.1 ms, which is three committed statements (claim, receipt, complete) at
+roughly the per-statement times measured above. 64% of samples are the
+backend idle in `Client/ClientRead`, i.e. waiting for the worker's next
+statement, and the machine is 28% busy. More workers fill that idle time:
+4 workers reach 2,835 jobs/s (3.1x).
+
+**From 10 workers on, commits queue behind the WAL write lock.** Going from
+10 to 32 workers adds only 9% (3,155 to 3,443 jobs/s). Over the same range
+`LWLock/WALWrite` grows from 16% of samples at 4 workers to 28% at 10 and 32%
+at 32: backends are waiting for another backend to finish writing the
+write-ahead log before their own commit can complete. Every job commits about
+three times, so 3,443 jobs/s is roughly 10,000 commits per second through one
+log.
+
+**CPU is not fully used, and the client is not the limit.** Machine CPU
+levels off at 76 to 78% of 4 logical CPUs. The bench process, which runs all
+workers, uses about 0.6 of a core at 10 or more workers (`client_cpu_s` /
+`drain_s`); PostgreSQL uses most of the rest. The idle share left over lines
+up with the WAL waits above.
+
+**The connection pool matters, but only up to the worker count.** At 16 and
+32 workers with a pool of 12, workers waited for a connection about 3 times
+per job (298,299 and 300,147 waits for 100,000 jobs). The pool sweep at 16
+workers shows the effect directly: 4 connections give 3,330 jobs/s, 16 give
+4,407, and 32 add nothing (4,323, inside the run-to-run range). Size the pool
+to at least the number of concurrent handlers.
+
+**What this means for a message broker.** On this machine, with handlers that
+do no work, PostgreSQL carried about 3,400 jobs/s through a durable queue with
+per-job audit rows, zero lease expiries and zero retries. The ceiling comes
+from commits per job, not from row locking: heavyweight lock waits
+(`Lock/transactionid` and similar) were at most 3.5% of samples in any
+100,000-job configuration, against 28 to 32% for `LWLock/WALWrite`. The cheaper levers come before adding a
+broker: fewer commits per job (claim and complete in fewer transactions), a
+database on its own host, and WAL settings. A separate broker would be worth
+its operational cost when sustained load needs more commits per second than
+one PostgreSQL primary can give after those changes, or when consumers need
+fan-out and replay rather than one-time work. None of those alternatives was
+measured here.
+<!-- analysis:end -->
+
+### Note on "dirty tree"
+
+`meta.json` for all four recorded runs says `dirty: true`. The runs were made
+from a fresh `git clone` of commit `22670a7` into a scratch directory, and the
+only change in that clone was the untracked `relayq-bench` binary built for
+the run (`git status --porcelain` showed `?? relayq-bench` and nothing else).
+`internal/bench` now ignores untracked files when computing the flag and lists
+modified files in `dirty_files`, so later runs will not repeat this.
+
+## Confounders
+
+- Workers and PostgreSQL share the same 4 logical CPUs, so above a few workers
+  they compete for CPU. A separate database host would shift the curve.
+- The machine is a cloud VM; identical runs varied by up to about 20% (see
+  the min to max ranges). That is why every cell reports median and range over
+  5 runs and configurations alternate order.
+- 1,000-job runs last well under a second at high worker counts, so pool
+  start-up and the final tail weigh more than in the 10,000 and 100,000-job
+  runs. Compare rates within one table, not across tables.
+- The handler does almost no work. With real handlers (milliseconds each),
+  more workers help for longer because the database is no longer the
+  bottleneck.
+
+## Not run
+
+- One million jobs: skipped to keep the session within its time budget. Not
+  extrapolated.
+- Separate database host, other PostgreSQL settings (`max_wal_size`,
+  `wal_buffers`, `commit_delay`), `LISTEN/NOTIFY` wake-ups instead of polling.
+
+## Earlier numbers
+
+`results.jsonl` holds the original version's 1,000-job rates (about 265, 554
+and 803 jobs/s at 1, 4 and 10 workers). That run had no Git revision, one pass
+per configuration, and other tests running at the same time, so it is kept for
+history only and not compared with the runs above.

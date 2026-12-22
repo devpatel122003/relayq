@@ -1,61 +1,194 @@
 # RelayQ
 
-RelayQ keeps track of background work so a server crash does not silently lose a job. A worker reserves a job for a short time. If it stops responding, another worker can take over.
+Background jobs on PostgreSQL that survive a crashed worker, plus a demo that
+shows exactly where "at least once" stops protecting you.
 
-## Try a simple example
+![Terminal running the crash demo next to the operations page timeline for the same job](docs/media/showcase.png)
 
-A worker saves a receipt and crashes before reporting success. The next worker tries again. A unique receipt key prevents the second attempt from creating a duplicate.
+*Left: `demo.sh` output. Right: the operations page for the same job. Worker 1
+writes the receipt and exits with status 42 before acknowledging; its lease
+expires, worker 2 claims attempt 2, finds the receipt already there and
+succeeds. Two attempts, one receipt. Real capture, 2026-12-22, local database.*
 
-**What to look for**
+## The result worth quoting
 
-On a fresh database, look for one completed job, two attempts and one receipt. The demo deliberately stops the first worker.
+<!-- bench-headline:begin -->
+| Measurement | Baseline | Result | Data |
+| --- | ---: | ---: | --- |
+| 100,000 jobs, phased drain, median jobs/s by worker count | 1 worker: 901 | 4: 2,835, 10: 3,155, 16: 3,335, 32: 3,443 | [raw](bench/runs/20261222T020220Z-22670a7ec980-char-100k/runs.jsonl) |
+| Prepared vs unprepared, 1 worker | 437 jobs/s | 1,133 jobs/s (2.60x) | [raw](bench/runs/20261222T020021Z-22670a7ec980-prepare-ab/runs.jsonl) |
+| Prepared vs unprepared, 10 workers | 1,581 jobs/s | 2,879 jobs/s (1.82x) | [raw](bench/runs/20261222T020021Z-22670a7ec980-prepare-ab/runs.jsonl) |
 
-## Get the code
+Local runs on Intel(R) Xeon(R) Processor @ 2.30GHz, 4 logical CPUs, 16473128 kB RAM; go1.27.5; PostgreSQL 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1) on the same machine. Not a production deployment. Method and caveats: [BENCHMARKS.md](BENCHMARKS.md).
 
-If you already have the implementation branch, skip this step. Otherwise, install Git and run
+![Drain rate vs worker count, 100,000 jobs](docs/bench/throughput-100k.svg)
+![Queue wait p50 and p95 vs worker count, 1,000 jobs](docs/bench/queue-wait-1k.svg)
+<!-- bench-headline:end -->
+
+Throughput stops growing at about 10 workers on this 4-CPU machine. The
+reasons are in [BENCHMARKS.md](BENCHMARKS.md#why-scaling-flattens).
+
+## Quick start
+
+Prerequisites: Go 1.27, PostgreSQL 16 (either Docker Compose, or the
+`initdb`/`pg_ctl` binaries from a PostgreSQL 16 package), and `psql`.
 
 ```bash
-git clone --branch implementation https://github.com/devpatel122003/relayq.git
+git clone https://github.com/devpatel122003/relayq.git
 cd relayq
 ```
 
-## Run the demo
+Start a throwaway database with a scoped role, a database marked disposable,
+and an unmarked one that tests use to prove destructive commands refuse it.
+Pick one:
 
-Use Go 1.27, PostgreSQL 16 and Docker Compose for local database setup. From this folder in Bash, run the following commands in order. Review the database reset warning below before testing.
- 
+```bash
+sh scripts/local-pg.sh start && eval "$(sh scripts/local-pg.sh env)"
+```
+
 ```bash
 docker compose up -d --wait
-until docker compose exec -T postgres pg_isready -U postgres >/dev/null; do sleep 1; done
-export DATABASE_URL="postgres://postgres:localdemo@127.0.0.1:55432/postgres?sslmode=disable"
-go mod download
+export RELAYQ_DATABASE_URL='postgres://relayq_dev:relayq_local_only@127.0.0.1:55432/relayq_dev?sslmode=disable'
+export RELAYQ_TEST_DATABASE_URL="$RELAYQ_DATABASE_URL"
+export RELAYQ_UNMARKED_DATABASE_URL='postgres://relayq_dev:relayq_local_only@127.0.0.1:55432/relayq_dev_unmarked?sslmode=disable'
+```
+
+(The `local-pg.sh` path was tested for this release. The Compose file passes
+`docker compose config` but was not started, because the build machine had no
+Docker daemon.)
+
+Run the crash demo. It drops and recreates only the `relayq_demo` schema:
+
+```bash
 DISPOSABLE=yes sh demo.sh
 ```
 
-Use an isolated database. Both tests and benchmarks TRUNCATE jobs, history and receipts. The demo drains pending jobs, so start with a fresh database. Seed creates a new key each time. Look for a completed job with two attempts and one new receipt. Run `go run . api` and `go run . worker` in two terminals for the live example. POST {"queue":"demo","key":"order-42","payload":7} to http://127.0.0.1:8080/jobs and read /jobs/1 or /metrics. Use the JSON string "poison" for retries or "invalid" for permanent failure. Run `go run . redrive 1` to reset a dead job and `go run . reconcile` to list IDs.
+Expected ending:
 
-A worker may die after the receipt insert. The unique queue/key pair absorbs a second attempt. External handlers need equivalent downstream deduplication. The two-second lease suits the short demo. The heartbeat primitive is tested but long-running work needs a renewal loop. Reaping occurs on idle polls. Queue metrics are global. Database failures can stop the demo process. Automatic schema setup assumes a trusted local database.
-
-## Verification
-
-After stopping the demo, run these commands in the same environment.
-
-```bash
-DISPOSABLE=yes go test -race -count=1 ./... && go vet ./...
-DISPOSABLE=yes go run . bench
+```text
+job 1  demo/order-...  status=succeeded  attempts=2  receipts=1
+  ...  attempt 1  receipt written
+  ...  attempt 1  lease expired (next: scheduled)
+  ...  attempt 2  receipt already existed (insert skipped)
+  ...  attempt 2  succeeded
+receipt: demo/order-... written by attempt 1
 ```
 
-Stop the server with Ctrl+C if running. Use a disposable working copy for generated state. Run `docker compose down` to stop the local database.
+Live version with the operations page:
+
+```bash
+export RELAYQ_SCHEMA=relayq_demo
+./relay api                      # http://127.0.0.1:8080
+./relay worker                   # second terminal
+./relay submit --key order-42 --payload '{"amount_cents":700}' --wait 10s
+```
+
+Payload `"poison"` fails every time (ends dead at 3 attempts), `"invalid"` fails
+permanently, `{"sleep_ms": 5000}` runs long enough to try cancel and heartbeats.
+
+## Tests and benchmark
+
+```bash
+RELAYQ_DISPOSABLE=yes go test -race -count=1 ./... && go vet ./...
+(cd clients/python && python3 -m unittest -v test_relayq_client)
+(cd clients/typescript && npm ci && npm test)
+RELAYQ_DISPOSABLE=yes go run . bench --jobs 1000 --workers 1,4,10 --repeats 5
+python3 scripts/bench_report.py bench/runs/<run-folder> ...
+sh scripts/restart-test.sh       # restarts a local PostgreSQL mid-run
+```
+
+Integration tests skip without `RELAYQ_TEST_DATABASE_URL`; set
+`RELAYQ_REQUIRE_DB=1` to make that a failure (CI does). Each test and each
+benchmark run works in its own `relayq_test_*` / `relayq_bench_*` schema and
+drops it afterwards.
+
+Cleanup: `sh scripts/local-pg.sh destroy` or `docker compose down -v`.
 
 ## How it works
 
-```text
-HTTP → PostgreSQL jobs → leased workers → unique receipts + history
+```mermaid
+flowchart LR
+    subgraph clients[Clients]
+        cli[relayq CLI]
+        py[Python client]
+        ts[TypeScript client]
+    end
+    ops[Operations page]
+    subgraph api[relayq api]
+        http[HTTP routes]
+        metrics["/metrics"]
+    end
+    subgraph worker[relayq worker process]
+        slots[worker slots<br/>claim, run, complete]
+        hb[heartbeat per job]
+        reaper[reaper loop]
+        sched[scheduler loop]
+    end
+    subgraph pg[(PostgreSQL schema)]
+        jobs[jobs]
+        attempts[job_attempts]
+        events[job_events]
+        receipts[receipts]
+        schedules[schedules]
+        workers[workers]
+    end
+    clients -->|POST /jobs, GET, cancel| http
+    ops -->|/api/overview, timeline, redrive| http
+    http --> jobs
+    slots -->|"claim: FOR UPDATE SKIP LOCKED, new lease token"| jobs
+    slots -->|"demo handler: INSERT ... ON CONFLICT DO NOTHING"| receipts
+    slots -->|"complete / fail: token must match"| jobs
+    hb -->|renew lease| jobs
+    reaper -->|expired leases, batches of 500| jobs
+    sched -->|"one job per occurrence key"| jobs
+    jobs --- attempts
+    jobs --- events
 ```
 
-Start with [main.go](main.go) to see how workers reserve jobs and recover after a crash.
+- **Claim** is one statement: lock the next due row with `SKIP LOCKED`, mark it
+  running with a fresh random token and a lease set by database time, record
+  the attempt, commit. The handler runs after that.
+- **Every later write** (renew, progress, complete, fail, release) must
+  present the token and an unexpired lease. A late "done" from a worker that
+  lost its lease changes nothing and is logged as `stale_ack_rejected`.
+- **The reaper** runs on its own timer, so expired leases are recovered while
+  producers keep adding work.
+- **Receipts** are deduplicated by a business key. Fencing cannot reach
+  systems outside the database, so those need their own idempotency key.
+  [Why](docs/semantics.md#receipts-and-why-external-systems-need-their-own-idempotency).
 
-## Measured results
+Code map: `internal/store` (all SQL, migrations, safety guard),
+`internal/worker` (lifecycle), `internal/httpapi` (routes and operations
+page), `internal/obs` (metrics, traces), `internal/cli`, `internal/bench`,
+`client` (Go), `clients/python`, `clients/typescript`.
 
-All three worker counts completed 1,000 jobs each with 1,000 receipts and zero retries. The separate crash demo needed two attempts for one receipt.
+## Guarantees and limits
 
-[Benchmark details](BENCHMARKS.md) · [Raw results](results.jsonl) · [Project requirements](PROJECT.md)
+- At-least-once execution. Handlers must be idempotent; the demo's receipt
+  table shows how.
+- One owner can change a job's state at a time (lease token plus database time).
+- Cancelling a running job is cooperative. If the handler finishes anyway, the
+  job is reported as succeeded with `cancel_requested: true`.
+- Queue wait and throughput numbers come from one 4-CPU machine with
+  PostgreSQL on the same host. They are not production measurements.
+- The HTTP API has no authentication and binds to 127.0.0.1.
+- The overview's counts and percentiles scan tables; fine locally, not at
+  hundreds of millions of rows.
+- Migration 0002 renames columns: stop old workers before migrating.
+- The `/jobs/{id}` status `completed` from v1 is now `succeeded`; `/metrics`
+  JSON keeps a `completed` key for old scripts.
+
+## More
+
+[Delivery semantics](docs/semantics.md) ·
+[Design note](docs/design-note.md) ·
+[Operations](docs/operations.md) ·
+[Benchmarks](BENCHMARKS.md) ·
+[Requirements](docs/requirements.md) ·
+[Demo script](docs/demo.md) ·
+[Interview notes](docs/INTERVIEW.md) ·
+[Verification record](RELEASE.md) ·
+[Status and next steps](docs/STATUS.md) ·
+[Baseline before v2](docs/evidence/baseline.md)
+
+Built by Dev Patel ([@devpatel122003](https://github.com/devpatel122003)).

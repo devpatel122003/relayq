@@ -1,0 +1,102 @@
+# Operating RelayQ locally
+
+## Processes
+
+| Command | What it does | Connections |
+| --- | --- | --- |
+| `relayq migrate` | applies `internal/store/migrations/*.sql` in order, each in a transaction under an advisory lock | 2 |
+| `relayq api` | HTTP API, operations page at `/`, `/metrics`, `/healthz` on 127.0.0.1:8080 | 8 |
+| `relayq worker` | claims and runs jobs; also runs the reaper, the scheduler and the worker heartbeat | concurrency + 4 |
+| `relayq drain` | a worker that exits once its queues have no ready, running or scheduled jobs (a job scheduled for later keeps it running; see [known gaps](semantics.md#known-gaps)) | concurrency + 4 |
+
+`api` and `worker` refuse to start unless the schema is at the version the
+binary expects, so a half-migrated schema is never used. Stop old workers
+before migrating: 0002 renames columns.
+
+## Operations page
+
+Open http://127.0.0.1:8080/ while `relayq api` runs.
+
+- **Find a job**: type an ID to see the attempt timeline (claims, receipt
+  written or already present, lease expiries, stale acknowledgements rejected,
+  retries, final state) and the receipt for its queue/key. `#job=12` in the URL
+  opens it directly.
+- **Queues**: counts per status, age of the oldest due job, queue wait
+  p50/p95/p99 over the last 15 minutes with the sample count. p95 is hidden
+  below 20 samples and p99 below 100.
+- **Retries per finished job**: histogram of attempts minus one (0 to 5+).
+- **Workers**: heartbeat age, in-flight count, draining state. A worker whose
+  heartbeat is older than 5 s is labelled "no heartbeat".
+- **Dead letters**: the oldest 20 dead jobs. Redrive needs the job ID typed
+  again and a reason; both go into the job's audit trail.
+
+The page refreshes every 3 s (pause with the Auto-refresh button), works with
+a keyboard alone, follows the system light/dark setting, labels every status
+with text, and turns tables into stacked cards below 700 px.
+
+Cost: the overview runs grouped counts over `jobs` and a percentile over
+recent `job_attempts`. Fine for local and benchmark sizes; cached for 1 s in
+the API. On a large table these would need summary tables.
+
+## Metrics
+
+`/metrics` on the API returns Prometheus text when the client asks for it
+(`Accept: text/plain` as Prometheus sends, or `?format=prometheus`). Plain
+`curl` still gets the JSON shape from before v2.
+
+API process (database-derived): `relayq_jobs{queue,status}`,
+`relayq_oldest_due_age_seconds{queue}`, `relayq_workers`,
+`relayq_worker_heartbeat_age_max_seconds`, `relayq_receipts`,
+`relayq_http_requests_total{route,code}` (route is the pattern such as
+`GET /jobs/{id}`, never the concrete path).
+
+Worker process (`relayq worker --metrics-addr 127.0.0.1:9101`):
+`relayq_claims_total{queue}`, `relayq_attempts_finished_total{queue,outcome}`,
+`relayq_lease_lost_total{queue}`, `relayq_stale_ack_rejected_total{queue}`,
+`relayq_heartbeat_errors_total{queue}`, `relayq_db_errors_total{op}`,
+`relayq_reaped_total`, `relayq_in_flight{queue}`,
+`relayq_queue_wait_seconds{queue}` (histogram), `relayq_handler_seconds{queue}` (histogram).
+
+Job IDs never appear in labels, so the number of series is bounded by queues
+times statuses or outcomes. A test checks this.
+
+## Traces
+
+`RELAYQ_TRACE=stderr relayq worker` prints one JSON line per finished attempt:
+job ID, attempt, queue/key as trace ID, start, duration, queue wait, outcome,
+error. It is a plain span log, not OpenTelemetry.
+
+## Dead letters and redrive
+
+```bash
+relayq dead
+relayq redrive 42 --reason "fixed the bad address"
+```
+
+Redrive asks you to type the job ID again unless `--yes` is given, and refuses
+to run without a terminal unless `--yes` is given. It resets the attempt
+budget, keeps `attempt_seq` counting, and writes a `redriven` event with actor
+and reason.
+
+## Schedules
+
+```bash
+relayq schedule --name nightly-report --queue demo --every 24h --missed skip
+```
+
+Any worker started with `--schedules` (the default for `worker`) runs the
+scheduler loop. See [semantics.md](semantics.md#recurring-jobs).
+
+## Database safety
+
+| Rule | Where it is enforced |
+| --- | --- |
+| `DATABASE_URL` is ignored; only `RELAYQ_DATABASE_URL` (and `RELAYQ_TEST_DATABASE_URL` for tests) is read | `internal/store/store.go`, `internal/testdb` |
+| Opening a store runs no DDL; `migrate` is explicit | `store.Open` |
+| Dropping anything needs all of: `RELAYQ_DISPOSABLE=yes`, database comment `relayq:disposable`, a non-superuser role, and a schema named `relayq_demo*`, `relayq_bench_*` or `relayq_test_*` | `internal/store/safety.go` |
+| Tests and benchmark runs each create their own schema and drop it afterwards | `internal/testdb`, `internal/bench` |
+
+`TestRefusesUnmarkedDatabase` checks refusal against an unmarked database and
+compares a sentinel row and the schema count before and after.
+`scripts/dev-db.sh` creates the scoped role, the marked database and the
+unmarked one.

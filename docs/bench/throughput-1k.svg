@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 400" width="720" height="400" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<title id="t">Throughput vs worker count (1,000 jobs, pool 12)</title><desc id="d">5 repeats per point on 4 CPUs; PostgreSQL on the same machine</desc>
+<rect width="720" height="400" fill="#ffffff"/>
+<text x="70" y="26" font-size="16" font-weight="600" fill="#191919">Throughput vs worker count (1,000 jobs, pool 12)</text>
+<text x="70" y="46" font-size="12" fill="#666666">5 repeats per point on 4 CPUs; PostgreSQL on the same machine</text>
+<line x1="70" x2="590" y1="344.0" y2="344.0" stroke="#e6e6e6"/>
+<text x="62" y="348.0" font-size="11" fill="#666666" text-anchor="end">0</text>
+<line x1="70" x2="590" y1="292.0" y2="292.0" stroke="#e6e6e6"/>
+<text x="62" y="296.0" font-size="11" fill="#666666" text-anchor="end">800</text>
+<line x1="70" x2="590" y1="240.0" y2="240.0" stroke="#e6e6e6"/>
+<text x="62" y="244.0" font-size="11" fill="#666666" text-anchor="end">1,600</text>
+<line x1="70" x2="590" y1="188.0" y2="188.0" stroke="#e6e6e6"/>
+<text x="62" y="192.0" font-size="11" fill="#666666" text-anchor="end">2,400</text>
+<line x1="70" x2="590" y1="136.0" y2="136.0" stroke="#e6e6e6"/>
+<text x="62" y="140.0" font-size="11" fill="#666666" text-anchor="end">3,200</text>
+<line x1="70" x2="590" y1="84.0" y2="84.0" stroke="#e6e6e6"/>
+<text x="62" y="88.0" font-size="11" fill="#666666" text-anchor="end">4,000</text>
+<text x="70.0" y="362" font-size="11" fill="#666666" text-anchor="middle">1</text>
+<text x="278.0" y="362" font-size="11" fill="#666666" text-anchor="middle">4</text>
+<text x="415.5" y="362" font-size="11" fill="#666666" text-anchor="middle">10</text>
+<text x="486.0" y="362" font-size="11" fill="#666666" text-anchor="middle">16</text>
+<text x="590.0" y="362" font-size="11" fill="#666666" text-anchor="middle">32</text>
+<line x1="70" x2="590" y1="344" y2="344" stroke="#666666"/>
+<text x="330.0" y="388" font-size="12" fill="#666666" text-anchor="middle">workers (log scale)</text>
+<text transform="translate(16 214.0) rotate(-90)" font-size="12" fill="#666666" text-anchor="middle">jobs per second</text>
+<path d="M70.0,286.2 L278.0,195.9 L415.5,160.6 L486.0,152.3 L590.0,165.0" fill="none" stroke="#257de0" stroke-width="2"/>
+<line x1="70.0" x2="70.0" y1="289.9" y2="272.3" stroke="#257de0" stroke-width="1.5"/>
+<circle cx="70.0" cy="286.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<line x1="278.0" x2="278.0" y1="211.9" y2="175.6" stroke="#257de0" stroke-width="1.5"/>
+<circle cx="278.0" cy="195.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<line x1="415.5" x2="415.5" y1="175.5" y2="148.9" stroke="#257de0" stroke-width="1.5"/>
+<circle cx="415.5" cy="160.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<line x1="486.0" x2="486.0" y1="171.2" y2="144.7" stroke="#257de0" stroke-width="1.5"/>
+<circle cx="486.0" cy="152.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<line x1="590.0" x2="590.0" y1="178.5" y2="152.0" stroke="#257de0" stroke-width="1.5"/>
+<circle cx="590.0" cy="165.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<path d="M70.0,282.2 L278.0,193.8 L415.5,162.0 L486.0,162.0 L590.0,159.2" fill="none" stroke="#f47230" stroke-width="2"/>
+<line x1="70.0" x2="70.0" y1="290.1" y2="281.8" stroke="#f47230" stroke-width="1.5"/>
+<circle cx="70.0" cy="282.2" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<line x1="278.0" x2="278.0" y1="212.1" y2="187.4" stroke="#f47230" stroke-width="1.5"/>
+<circle cx="278.0" cy="193.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<line x1="415.5" x2="415.5" y1="175.3" y2="152.7" stroke="#f47230" stroke-width="1.5"/>
+<circle cx="415.5" cy="162.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<line x1="486.0" x2="486.0" y1="178.8" y2="157.6" stroke="#f47230" stroke-width="1.5"/>
+<circle cx="486.0" cy="162.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<line x1="590.0" x2="590.0" y1="184.5" y2="151.0" stroke="#f47230" stroke-width="1.5"/>
+<circle cx="590.0" cy="159.2" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="600.0" y="169.0" font-size="12" fill="#191919">drain (phased)</text>
+<text x="600.0" y="154.0" font-size="12" fill="#191919">end-to-end</text>
+<rect x="70" y="63" width="12" height="3" fill="#257de0"/>
+<text x="86" y="68" font-size="11" fill="#666666">drain (phased)</text>
+<rect x="202" y="63" width="12" height="3" fill="#f47230"/>
+<text x="218" y="68" font-size="11" fill="#666666">end-to-end</text>
+<text x="70" y="388" font-size="10" fill="#666666">dot = median, whisker = min–max</text>
+</svg>
