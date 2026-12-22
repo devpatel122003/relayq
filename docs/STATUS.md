@@ -1,8 +1,8 @@
 # Status of the RelayQ v2 work
 
 Progress note for whoever picks this up next. Branch
-`claude/great-ritchie-aeu9f8`, started from `main` at `eddac57`. Local commits
-only; nothing has been pushed.
+`claude/great-ritchie-aeu9f8`, started from `main` at `eddac57`. Pushed, with
+draft pull request devpatel122003/relayq#1 open; not merged.
 
 Legend: **pass** = done and checked by a command in this repository;
 **partial** = done with a stated gap; **blocked** = needs something this
@@ -38,9 +38,9 @@ machine did not have; **not run** = deliberately skipped.
 | 4 | One million jobs | not run | time budget; not extrapolated |
 | 4 | Bottleneck found from measurements before changing anything | pass | `BENCHMARKS.md#finding-the-bottleneck-before-changing-anything` |
 | 5 | Terminal and timeline side by side; throughput and latency charts; why scaling flattens; broker evidence | pass | `README.md`, `docs/media/showcase.png`, `BENCHMARKS.md#why-scaling-flattens` |
-| 6 | Fast and full CI profiles, least privilege, pinned actions, timeouts | partial | `.github/workflows/test.yml` written and read through; **never run on GitHub** |
+| 6 | Fast and full CI profiles, least privilege, pinned actions, timeouts | partial | fast profile (`go`, `clients`) passes on GitHub Actions for pull request #1 at `ed1cc1c`; full profile (manual dispatch) **not run**; see `RELEASE.md#hosted-ci` |
 | 6 | Run folders with provenance, raw JSONL, validation, generated tables and plots | pass | `bench/runs/*/{meta.json,runs.jsonl,validation.json}`, `scripts/bench_report.py` |
-| 6 | Status badge | not run | no verified hosted run, so no badge |
+| 6 | Status badge | not run | the workflow has not run on `main` yet, so there is no verified badge target |
 | 6 | Coverage percentage | not run | not measured, so not reported |
 | 7.1 | README: demo first, real capture, one result with data link, quick start, Mermaid, limits | pass | `README.md` |
 | 7.1 | PROJECT.md turned into requirements | pass | `docs/requirements.md` |
@@ -77,10 +77,11 @@ passed each time, and the cluster was left as found.
 
 ## Next actions
 
-1. Push the branch and open a pull request (only once you decide to; this
-   session did not push).
-2. Let the `go` and `clients` jobs run on GitHub. If they pass, consider a
-   badge pointing at that workflow.
+1. Review pull request #1 and decide whether to merge it (CI is green on
+   `ed1cc1c`).
+2. After a merge, once the workflow passes on `main`, a badge pointing at it
+   would have a verified target. Optionally run the full profile from the
+   Actions tab (workflow_dispatch, profile `full`).
 3. On a machine with Docker: `docker compose up -d --wait`, then the README
    quick start with the Compose URLs.
 4. Optional: the one-million-job run with `--jobs 1000000 --workers 10

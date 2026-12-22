@@ -1,7 +1,9 @@
 # Local verification record
 
-What was run for this branch, where, and what it showed. Nothing here was run
-on hosted CI, and nothing was pushed or published.
+What was run for this branch, where, and what it showed. Most checks ran on
+a local VM; the fast CI profile also ran on GitHub Actions for pull request
+devpatel122003/relayq#1 (see "Hosted CI" below). Nothing was published or
+merged.
 
 ## Environment
 
@@ -29,7 +31,8 @@ on hosted CI, and nothing was pushed or published.
 | Mutation check | removed token and expiry from the fencing predicate by hand | `TestLeaseFencing` failed as expected; change reverted |
 | Benchmarks | four recorded runs from a fresh clone of `22670a7` | all runs reconciled every accepted ID; see `BENCHMARKS.md` |
 | Operations page | `node scripts/capture.mjs` plus a keyboard pass in Chromium | see below |
-| Workflow file | read through; actions pinned to commit SHAs | **not run on GitHub**; valid file is not the same as a passing run |
+| Workflow, fast profile | GitHub Actions on pull request #1 | `go` and `clients` passed on `ed1cc1c` after three fixes (below) |
+| Workflow, full profile | manual dispatch only | **not run** |
 | Compose | `docker compose config` | parses; **never started** (no Docker daemon) |
 | Fresh checkout | clone, README quick start, all of the above | pass after one fix to `scripts/local-pg.sh`; details in `docs/STATUS.md#fresh-checkout` |
 
@@ -50,6 +53,23 @@ Checked in headless Chromium at 1440 px and 390 px (`docs/media/ops-desktop.png`
 
 Not checked: screen reader output, Windows high-contrast mode.
 
+## Hosted CI
+
+The first runs on GitHub found three problems that local runs had missed. All
+three were in CI steps or a test, not in the queue itself:
+
+1. The Python client step ran `python3 -I -m unittest test_relayq_client`.
+   Isolated mode leaves the current directory off the import path, so the
+   module was not found. Now `unittest discover -s .` (`ea70802`).
+2. The unmarked-database check ran `go run . demo-reset` and expected exit
+   code 3. RelayQ refused correctly and exited 3, but `go run` reports a
+   child's exit 3 as its own exit 1. Now a built binary is checked
+   (`a5dc9ab`).
+3. `TestAbandonedHandlerStopsRenewing` let the stuck handler's last write
+   race the schema drop in test cleanup, which deadlocked once on CI and
+   1 time in 40 locally. The test now waits for that write (the rejected
+   late result) before ending; 100 of 100 local runs passed (`ed1cc1c`).
+
 ## Review findings
 
 An independent review of the diff found ten issues. Seven were fixed with
@@ -58,7 +78,9 @@ documented in [docs/semantics.md](docs/semantics.md#known-gaps).
 
 ## Not done
 
-- Hosted CI run; status badge (no verified target, so none was added).
+- Full CI profile (manual dispatch); status badge (the workflow has passed on
+  the pull request branch but not yet on `main`, so there is no verified
+  target for a badge yet).
 - One-million-job benchmark; separate database host.
 - Compose start-up.
 - Coverage percentage (not measured, so not reported).
