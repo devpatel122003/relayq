@@ -119,8 +119,9 @@ dead rows grew past 300,000 (BENCHMARKS.md, "One million jobs").
   `10s` on the server. `compose.yaml` and `scripts/local-pg.sh` already do;
   on a managed database, change it in the provider's parameter settings.
 
-Together these kept dead rows under 77,000 and raised one-million-job drain
-throughput from 2,961 to 3,493 jobs/s (median of 2 runs each, alternating).
+Together they kept peak dead rows at 81,562 instead of 392,375 and raised
+one-million-job drain throughput from 2,945 to 3,415 jobs/s (1.16x, median
+of 2 runs each, alternating with the previous revision).
 Not measured: their effect on a busy server running other workloads.
 
 ## Database safety

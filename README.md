@@ -81,11 +81,12 @@ one receipt. Raw data for every number is committed under
 | Measurement | Baseline | Result | Data |
 | --- | ---: | ---: | --- |
 | Batched claims and completions, 32 workers, 100,000 jobs, drain rate | 4,318 jobs/s | 7,354 jobs/s (1.70x) | [raw](bench/runs/20261222T032305Z-576e83597242-batch-ab-100k/runs.jsonl) |
+| Autovacuum tuned for `jobs` (migration 0003, naptime 10 s), 1,000,000 jobs, 32 workers, drain rate | 2,945 jobs/s | 3,415 jobs/s (1.16x) | [raw](bench/runs/20261222T071118Z-9be7f18e7506-million-fix-after-1/runs.jsonl) |
 | Prepared vs unprepared statements, 1 worker, drain rate | 437 jobs/s | 1,133 jobs/s (2.60x) | [raw](bench/runs/20261222T020021Z-22670a7ec980-prepare-ab/runs.jsonl) |
 | Batching with 5 ms handlers, 64 workers, drain rate | 3,134 jobs/s | 4,235 jobs/s (1.35x) | [raw](bench/runs/20261222T033623Z-b1aee847d0fe-handler-5ms/runs.jsonl) |
 | Median queue wait, jobs arriving one at a time, 4 workers | 42.6 ms (polling every 250 ms) | 1.0 ms (LISTEN/NOTIFY) | [raw](bench/runs/20261222T042850Z-007429de5088-trickle-50/runs.jsonl) |
 | Median queue wait, jobs arriving one at a time, 16 workers | 11.2 ms (polling every 250 ms) | 1.0 ms (LISTEN/NOTIFY) | [raw](bench/runs/20261222T042850Z-007429de5088-trickle-50/runs.jsonl) |
-| Single-row enqueue, 8 producers, wake-up notifications throttled | 3,865 jobs/s (no notifications) | 3,780 jobs/s (0.98x) | [raw](bench/runs/20261222T060235Z-a212aee2fb12-enqueue-notify-throttled/runs.jsonl) |
+| Single-row enqueue, 8 producers, wake-up notifications throttled | 3,665 jobs/s (no notifications) | 3,643 jobs/s (0.99x) | [raw](bench/runs/20261222T062454Z-15de7d28a248-enqueue-notify-more/runs.jsonl) |
 
 Local runs on Intel(R) Xeon(R) Processor @ 2.30GHz, 4 logical CPUs, 16473128 kB RAM; go1.27.5; PostgreSQL 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1) on the same machine. Not a production deployment. Method and caveats: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -119,13 +120,15 @@ What the numbers say:
 - **Wake-ups no longer slow down enqueue.** PostgreSQL makes transactions
   that sent a `NOTIFY` take turns at commit, so one notification per insert
   cut parallel single-row enqueue from 3,526 to 2,014 jobs/s. Sending at most
-  one per queue every 5 ms brought it to 3,780 against 3,865 without
-  notifications, while an idle worker still picks up a new job in about
-  1 ms. ([details](BENCHMARKS.md#wake-up-notifications-under-heavy-enqueue-load))
-- **It holds at one million jobs, and the obvious database setting did not
-  help.** One million jobs drained at 3,178 jobs/s with 32 workers, every
-  job exactly once, at 0.85x the 10,000-job rate from the same session.
-  PostgreSQL's group commit (`commit_delay`) made every configuration slower.
+  one per queue every 5 ms brought it to 3,643 against 3,665 without
+  notifications (15 runs each), while an idle worker still picks up a new job
+  in about 1 ms. ([details](BENCHMARKS.md#wake-up-notifications-under-heavy-enqueue-load))
+- **A million-job run found a slowdown, and tuning autovacuum fixed it.**
+  Throughput fell as dead row versions piled up between autovacuum passes
+  (every claim and completion leaves one). Vacuuming `jobs` at 2% dead rows
+  and checking every 10 s raised one-million-job throughput with 32 workers
+  from 2,945 to 3,415 jobs/s, every job exactly once. PostgreSQL's group
+  commit (`commit_delay`) made every configuration slower.
   ([details](BENCHMARKS.md#one-million-jobs))
 - **Prepared statements matter at one worker.** Preparing the hot-path
   statements took a single worker from 437 to 1,133 jobs/s, because each
@@ -251,6 +254,9 @@ Three decisions carry most of the design:
 - If a claim reply is lost and the database then stays unreachable for a
   whole lease, those jobs are recovered by the reaper and lose one attempt.
 - Migration 0002 renames columns, so stop old workers before migrating.
+- Autovacuum must keep up with the dead rows every job leaves behind.
+  Migration 0003 tunes the `jobs` table; the server's `autovacuum_naptime`
+  should be lowered to 10s too ([details](docs/operations.md#postgresql-settings)).
 
 ## Quick start
 

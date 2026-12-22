@@ -208,7 +208,7 @@ Queue wait = claim time minus enqueue time, by database clock. Claim statements 
 
 ### Cost of wake-up notifications on single-row enqueue
 
-Concurrent mode: 8 producers each insert one job per statement while 4 workers drain (10,000 jobs per run, pool 12). Notifications on and off alternate within each folder. Enqueue rate = jobs accepted per second of enqueue time; end-to-end = jobs finished per second from the first enqueue. Raw data: [ae0dff90689c](bench/runs/20261222T051328Z-ae0dff90689c-enqueue-notify-ab/runs.jsonl), [a212aee2fb12](bench/runs/20261222T060235Z-a212aee2fb12-enqueue-notify-throttled/runs.jsonl).
+Concurrent mode: 8 producers each insert one job per statement while 4 workers drain (10,000 jobs per run, pool 12). Notifications on and off alternate within each folder. Enqueue rate = jobs accepted per second of enqueue time; end-to-end = jobs finished per second from the first enqueue. Raw data: [ae0dff90689c](bench/runs/20261222T051328Z-ae0dff90689c-enqueue-notify-ab/runs.jsonl), [a212aee2fb12](bench/runs/20261222T060235Z-a212aee2fb12-enqueue-notify-throttled/runs.jsonl), [15de7d28a248](bench/runs/20261222T062454Z-15de7d28a248-enqueue-notify-more/runs.jsonl).
 
 | Revision | Notifications | Runs | Enqueue, jobs/s | End-to-end, jobs/s |
 | --- | --- | ---: | ---: | ---: |
@@ -216,6 +216,8 @@ Concurrent mode: 8 producers each insert one job per statement while 4 workers d
 | `ae0dff90689c` | one per enqueue | 5 | 2,014 (1,883–2,265) | 1,258 (1,043–1,485) |
 | `a212aee2fb12` | off | 5 | 3,865 (3,722–4,188) | 1,566 (1,329–1,642) |
 | `a212aee2fb12` | throttled (one per queue per 5 ms) | 5 | 3,780 (3,547–3,840) | 1,371 (1,275–1,551) |
+| `15de7d28a248` | off | 15 | 3,665 (3,207–4,096) | 1,398 (1,180–1,646) |
+| `15de7d28a248` | throttled (one per queue per 5 ms) | 15 | 3,643 (3,010–4,147) | 1,491 (1,069–1,687) |
 
 ### `commit_delay` 0 against 1000 µs, 10,000 jobs
 
@@ -238,6 +240,37 @@ Every run was validated: each job succeeded exactly once with one receipt, with 
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 10 | 3 | 57,266 (54,083–57,354) | 2,011 (2,010–2,026) | 497 | 2,535 (2,145–2,587) (0.79x) |
 | 32 | 3 | 57,174 (55,527–60,669) | 3,178 (3,125–3,209) | 315 | 3,755 (3,180–4,025) (0.85x) |
+
+### Autovacuum settings, 1,000,000 jobs, 32 workers
+
+Phased drain, pool 12, batching on. `stats.txt` in each folder samples the `jobs` table's statistics every 5 s (updates, dead rows, autovacuum count). Default = PostgreSQL defaults (`autovacuum_naptime` 1 min, `autovacuum_vacuum_scale_factor` 0.2). Tuned = naptime 10 s and scale factor 0.02, set server-wide; the four runs alternated.
+
+| Run | Settings | Revision | Drain, jobs/s | Peak dead rows | Data |
+| --- | --- | --- | ---: | ---: | --- |
+| av-tuned-1 | naptime 10 s, scale factor 0.02 (server) | `15de7d28a248` | 3,481 | 71,450 | [raw](bench/runs/20261222T063532Z-15de7d28a248-million-av-tuned-1/runs.jsonl) |
+| av-default-2 | defaults | `15de7d28a248` | 3,014 | 391,478 | [raw](bench/runs/20261222T064043Z-15de7d28a248-million-av-default-2/runs.jsonl) |
+| av-tuned-2 | naptime 10 s, scale factor 0.02 (server) | `15de7d28a248` | 3,504 | 76,492 | [raw](bench/runs/20261222T064639Z-15de7d28a248-million-av-tuned-2/runs.jsonl) |
+| av-default-3 | defaults | `15de7d28a248` | 2,908 | 405,200 | [raw](bench/runs/20261222T065149Z-15de7d28a248-million-av-default-3/runs.jsonl) |
+| migration-0003 | naptime 10 s (server), scale factor 0.02 on `jobs` (migration 0003) | `9be7f18e7506` | 3,262 | 67,196 | [raw](bench/runs/20261222T065950Z-9be7f18e7506-million-migration-0003/runs.jsonl) |
+| migration-0003 | naptime 10 s (server), scale factor 0.02 on `jobs` (migration 0003) | `9be7f18e7506` | 3,207 | 67,196 | [raw](bench/runs/20261222T065950Z-9be7f18e7506-million-migration-0003/runs.jsonl) |
+
+**The shipped change, before and after**, run in turn (after, before, after, before). Before = the previous revision `15de7d28a248` on server defaults; after = `9be7f18e7506` (migration 0003) with `autovacuum_naptime` 10 s on the server.
+
+| Version | Runs | Drain, jobs/s | Peak dead rows | Data |
+| --- | ---: | ---: | ---: | --- |
+| before | 2 | 2,945 (2,930–2,960) | 392,375 | [1](bench/runs/20261222T071633Z-15de7d28a248-million-fix-before-1/runs.jsonl), [2](bench/runs/20261222T072803Z-15de7d28a248-million-fix-before-2/runs.jsonl) |
+| after | 2 | 3,415 (3,391–3,439) | 81,562 | [1](bench/runs/20261222T071118Z-9be7f18e7506-million-fix-after-1/runs.jsonl), [2](bench/runs/20261222T072240Z-9be7f18e7506-million-fix-after-2/runs.jsonl) |
+
+Change in median drain rate: 1.16x.
+
+Drain rate against dead rows during the default-settings run [`20261222T062848Z-15de7d28a248-million-sampled`](bench/runs/20261222T062848Z-15de7d28a248-million-sampled/stats.txt), 5-second samples (two updates per job):
+
+| Dead rows | Samples | Median jobs/s |
+| --- | ---: | ---: |
+| 0k to 100k | 10 | 3,663 |
+| 100k to 200k | 14 | 3,381 |
+| 200k to 300k | 15 | 3,162 |
+| 300k and more | 20 | 2,990 |
 
 ### Regression check: claim changes against the previous revision
 
@@ -517,13 +550,14 @@ keeps claiming until the queue is empty, so a burst only needs the first
 wake-up. A lone enqueue still notifies at once.
 
 **Result.** With the throttle, notifications on and off enqueue at 3,780 and
-3,865 jobs/s (0.98x, within run-to-run variation). End-to-end throughput was
-1,371 against 1,566 jobs/s, but the ranges overlap widely (1,275 to 1,551
-against 1,329 to 1,642) over 5 runs each, so this does not show a clear
-difference. Client CPU was slightly higher with notifications on (4.05 to
-4.37 s against 3.85 to 4.22 s per run); that is a plausible cost of the
-listening connection and wake-ups on a 4-CPU machine, not a proven one. A
-trickle check at 50 jobs/s with 4 workers kept the median queue wait at
+3,865 jobs/s (0.98x, within run-to-run variation). End-to-end throughput
+first looked lower with notifications on (1,371 against 1,566 jobs/s, 5 runs
+each), but the ranges overlapped widely, so the comparison was repeated with
+15 runs each on the current revision. Then notifications on came out ahead,
+1,491 against 1,398 jobs/s, again with overlapping ranges (1,069 to 1,687
+against 1,180 to 1,646), and enqueue was 3,643 against 3,665 (0.99x). The
+first gap was noise: there is no end-to-end cost this benchmark can detect.
+A trickle check at 50 jobs/s with 4 workers kept the median queue wait at
 1.1 ms (p95 2.0 ms, 3 runs,
 [raw](bench/runs/20261222T060345Z-a212aee2fb12-trickle-throttle-check/runs.jsonl)),
 as expected: at 50 jobs/s every enqueue falls in a new window.
@@ -541,11 +575,46 @@ the runs. Other settings (`max_wal_size`, `wal_buffers`) were not tried.
 ## One million jobs
 
 Ten times the largest earlier run, to see whether a bigger table changes
-anything. All 6 runs validated, with no lease expiries or retries. Drain rate
-was 0.79x (10 workers) and 0.85x (32 workers) of the 10,000-job rate measured
-minutes earlier in the same session. The cause was not investigated; larger
-indexes and autovacuum work are the likely candidates, but neither was
-measured. Enqueue in batches ran at about 57,000 jobs/s.
+anything. All runs validated, with no lease expiries or retries. The first
+runs drained at 0.79x (10 workers) and 0.85x (32 workers) of the 10,000-job
+rate measured minutes earlier in the same session, so the next step was
+finding out why.
+
+**Finding the cause.** The wait profile looked the same as at 10,000 jobs
+(mostly commits waiting on the transaction log), so the slowdown was not a
+new bottleneck. Sampling the `jobs` table's statistics every 5 seconds during
+a drain showed a sawtooth: right after each autovacuum the rate was about
+3,660 jobs/s, close to the 10,000-job rate, and it fell as dead rows piled up,
+to about 2,990 jobs/s past 300,000 dead rows (table above). Two facts explain
+it:
+
+- None of the updates are HOT (`n_tup_hot_upd` stayed at 0). `status` is in
+  several indexes, so every claim and completion writes new index entries
+  and leaves a dead row version behind: about 7,000 dead rows a second at
+  this rate.
+- With PostgreSQL's defaults, autovacuum cleans a table once 20% of its rows
+  are dead, and wakes up at most once a minute (`autovacuum_naptime`). A
+  10,000-job run never builds up more than about 20,000 dead rows, so it
+  never sees the slowdown.
+
+**The fix** (migration 0003 and the local PostgreSQL setups). `jobs` is now
+vacuumed at 2% dead rows, and `compose.yaml` and `scripts/local-pg.sh` set
+`autovacuum_naptime` to 10 s; the per-table trigger alone would still wait
+for the once-a-minute check. A first test with both settings applied
+server-wide kept dead rows under 77,000 and gave 3,481 and 3,504 jobs/s
+against 3,014 and 2,908 with defaults. The shipped change, run in turn with
+the previous revision, kept peak dead rows at 81,562 against 392,375 and
+raised the drain rate from 2,945 to 3,415 jobs/s (1.16x, 2 runs each; the
+slower "after" run beat the faster "before" run). Waits on other
+transactions' row locks fell from 4.3% to about 2.5% of samples.
+
+**Caveats.** Two runs per side is few; the result is consistent across the
+server-wide test and the shipped change, but the exact factor is not
+precise. A confirmation run of the shipped change outside the alternating
+pair drained at 3,262 and 3,207 jobs/s, a reminder that this VM drifts
+between runs. More frequent vacuuming costs some I/O on a server that does
+other work; that was not measured. Enqueue in batches ran at about 57,000
+jobs/s throughout.
 
 ### Note on "dirty tree"
 

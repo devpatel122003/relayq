@@ -37,7 +37,14 @@ def kind(run):
     if "-regress" in n:
         return "regress" + n.rsplit("-regress", 1)[1]
     for k in ("trickle-50", "smoke-1k", "prepare-ab", "pool-sweep-10k", "char-100k", "batch-ab-10k", "batch-ab-100k",
-              "handler-5ms", "handler-50ms-low", "handler-50ms-high", "enqueue-notify-ab", "enqueue-notify-throttled", "million"):
+              "handler-5ms", "handler-50ms-low", "handler-50ms-high", "enqueue-notify-ab", "enqueue-notify-throttled", "enqueue-notify-more", "million"):
+        if n.endswith(k):
+            return k
+    if "-million-fix-" in n:
+        return "fix-" + n.rsplit("-million-fix-", 1)[1]
+    if "-million-av-" in n:
+        return "av-" + n.rsplit("-million-av-", 1)[1]
+    for k in ("million-migration-0003", "million-sampled", "100k-sampled"):
         if n.endswith(k):
             return k
     if "-pgtune-commit-delay-" in n:
@@ -343,10 +350,11 @@ def section_enqueue(folders):
     for f in folders:
         g = groups(f["runs"], ["notify"])
         rev = f["meta"]["revision"][:12]
-        label = "throttled (one per queue per 5 ms)" if f["name"].endswith("throttled") else "one per enqueue"
+        thr = not f["name"].endswith("notify-ab")
+        label = "throttled (one per queue per 5 ms)" if thr else "one per enqueue"
         for nt in (False, True):
             e, x = stat(g[(nt,)], "enqueue_rate"), stat(g[(nt,)], "e2e_rate")
-            res[(f["name"].endswith("throttled"), nt)] = (e, x)
+            res[(thr, nt)] = (e, x)
             out.append(f"| `{rev}` | {label if nt else 'off'} | {e['n']} | {fmt(e)} | {fmt(x)} |")
     return out, res
 
@@ -389,6 +397,58 @@ def section_million(run, ref=None):
         rr = stat(refg.get((w,), []), "drain_rate")
         cmp = f"{fmt(rr)} ({d['median']/rr['median']:.2f}x)" if rr else "not run"
         out.append(f"| {w} | {d['n']} | {fmt(stat(v, 'enqueue_rate'))} | {fmt(d)} | {secs:,.0f} | {cmp} |")
+    return out
+
+
+def section_autovacuum(ab, mig, sampled, fix=()):
+    """ab: alternating default/tuned folders; mig: run with migration 0003 and naptime 10s."""
+    def dead(f):
+        p = ROOT / f["path"] / "stats.txt"
+        if not p.exists():
+            return None
+        d = [int(x.split("|")[6]) for x in p.read_text().splitlines() if x.count("|") >= 10]
+        return max(d) if d else None
+    out = ["### Autovacuum settings, 1,000,000 jobs, 32 workers", "",
+           "Phased drain, pool 12, batching on. `stats.txt` in each folder samples the `jobs` table's statistics every 5 s "
+           "(updates, dead rows, autovacuum count). Default = PostgreSQL defaults (`autovacuum_naptime` 1 min, "
+           "`autovacuum_vacuum_scale_factor` 0.2). Tuned = naptime 10 s and scale factor 0.02, set server-wide; the four runs alternated.", "",
+           "| Run | Settings | Revision | Drain, jobs/s | Peak dead rows | Data |", "| --- | --- | --- | ---: | ---: | --- |"]
+    for f in ab + mig:
+        r = f["runs"]
+        name = f["name"].rsplit("-million-", 1)[1]
+        sett = ("naptime 10 s, scale factor 0.02 (server)" if "tuned" in name else
+                "naptime 10 s (server), scale factor 0.02 on `jobs` (migration 0003)" if "migration" in name else "defaults")
+        pk = dead(f)
+        for x in r:
+            out.append(f"| {name} | {sett} | `{f['meta']['revision'][:12]}` | {x['drain_rate']:,.0f} | {pk:,} | [raw]({f['path']}/runs.jsonl) |" if pk else
+                       f"| {name} | {sett} | `{f['meta']['revision'][:12]}` | {x['drain_rate']:,.0f} | n/a | [raw]({f['path']}/runs.jsonl) |")
+    if fix:
+        g = defaultdict(list)
+        for f in fix:
+            g["after" if "after" in f["name"] else "before"] += [(x["drain_rate"], dead(f), f) for x in f["runs"]]
+        out += ["", "**The shipped change, before and after**, run in turn (after, before, after, before). Before = the previous revision "
+                f"`{g['before'][0][2]['meta']['revision'][:12]}` on server defaults; after = `{g['after'][0][2]['meta']['revision'][:12]}` "
+                "(migration 0003) with `autovacuum_naptime` 10 s on the server.", "",
+                "| Version | Runs | Drain, jobs/s | Peak dead rows | Data |", "| --- | ---: | ---: | ---: | --- |"]
+        for k in ("before", "after"):
+            rates = [x[0] for x in g[k]]
+            out.append(f"| {k} | {len(rates)} | {statistics.median(rates):,.0f} ({min(rates):,.0f}–{max(rates):,.0f}) | "
+                       f"{max(x[1] for x in g[k]):,} | " + ", ".join(f"[{i + 1}]({x[2]['path']}/runs.jsonl)" for i, x in enumerate(g[k])) + " |")
+        a_, b_ = statistics.median(x[0] for x in g["after"]), statistics.median(x[0] for x in g["before"])
+        out.append(f"\nChange in median drain rate: {a_/b_:.2f}x.")
+    if sampled:
+        out += ["", "Drain rate against dead rows during the default-settings run "
+                f"[`{sampled['name']}`]({sampled['path']}/stats.txt), 5-second samples (two updates per job):", "",
+                "| Dead rows | Samples | Median jobs/s |", "| --- | ---: | ---: |"]
+        p = (ROOT / sampled["path"] / "stats.txt").read_text().splitlines()
+        v = [tuple(map(float, (x.split("|")[0], x.split("|")[3], x.split("|")[6]))) for x in p if x.count("|") >= 10]
+        rates = [((b[1] - a[1]) / 2 / (b[0] - a[0]), b[2]) for a, b in zip(v, v[1:]) if b[1] > a[1]][1:-1]
+        buckets = defaultdict(list)
+        for r_, d in rates:
+            buckets[min(int(d // 100000), 3)].append(r_)
+        for k in sorted(buckets):
+            label = f"{k*100:,}k to {(k+1)*100:,}k" if k < 3 else "300k and more"
+            out.append(f"| {label} | {len(buckets[k])} | {statistics.median(buckets[k]):,.0f} |")
     return out
 
 
@@ -511,7 +571,7 @@ def main(folders):
             a, b = stat(g[(w, 250.0, False)], "wait_p50_ms"), stat(g[(w, 250.0, True)], "wait_p50_ms")
             headline.append(f"| Median queue wait, jobs arriving one at a time, {w} workers | {a['median']:,.1f} ms (polling every 250 ms) | {b['median']:,.1f} ms "
                             f"(LISTEN/NOTIFY) | [raw]({t['path']}/runs.jsonl) |")
-    enq = [runs[k] for k in ("enqueue-notify-ab", "enqueue-notify-throttled") if k in runs]
+    enq = [runs[k] for k in ("enqueue-notify-ab", "enqueue-notify-throttled", "enqueue-notify-more") if k in runs]
     if enq:
         s, res = section_enqueue(enq)
         md += s + [""]
@@ -524,6 +584,16 @@ def main(folders):
         md += section_commit_delay(cd) + [""]
     if "million" in runs:
         md += section_million(runs["million"], [f for f in cd if "-commit-delay-0-" in f["name"]]) + [""]
+    ab = sorted((runs[k] for k in runs if k.startswith("av-")), key=lambda f: f["name"])
+    if ab:
+        fix = sorted((runs[k] for k in runs if k.startswith("fix-")), key=lambda f: f["name"])
+        md += section_autovacuum(ab, [runs[k] for k in ("million-migration-0003",) if k in runs], runs.get("million-sampled"), fix) + [""]
+        if fix:
+            bf = [x["drain_rate"] for f in fix if "before" in f["name"] for x in f["runs"]]
+            af = [x["drain_rate"] for f in fix if "after" in f["name"] for x in f["runs"]]
+            b_, a_ = statistics.median(bf), statistics.median(af)
+            headline.insert(1, f"| Autovacuum tuned for `jobs` (migration 0003, naptime 10 s), 1,000,000 jobs, 32 workers, drain rate | {b_:,.0f} jobs/s | {a_:,.0f} jobs/s "
+                               f"({a_/b_:.2f}x) | [raw]({[f for f in fix if 'after' in f['name']][0]['path']}/runs.jsonl) |")
     reg = sorted((runs[k] for k in runs if k.startswith("regress")), key=lambda f: f["name"])
     if len(reg) >= 2:
         md += section_regress(reg) + [""]
