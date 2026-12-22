@@ -383,27 +383,44 @@ workers reach about a quarter of that rate and are nowhere near it. Batching
 only pays off once the combined job rate approaches the zero-work ceiling,
 which with 5 ms jobs happens around 64 workers.
 
-**A fixed cost per job that is only partly explained.** With one worker, a
-5 ms job takes 8.18 ms and a 50 ms job takes 53.57 ms: 3.2 to 3.6 ms per job
-outside the handler. A zero-work job took about 0.9 ms per job in the batching
-runs (an earlier session, so only a rough reference), which leaves about 2.3
-to 2.7 ms that appears only when the handler pauses. Two things were measured:
+**Where the extra time per job goes.** With one worker, a 5 ms job took
+8.18 ms in the run above, more than the 5 ms handler plus the roughly 0.9 ms
+a zero-work job costs. The first estimate of that gap compared runs from
+different sessions, so it was measured again within one session, in two
+steps (ad hoc programs, not kept as artifacts):
 
-- The timer itself overshoots a little: a 5 ms Go timer fired after 5.29 ms
-  on average and a 50 ms timer after 50.37 ms on this VM.
-- A database round trip is slower right after the connection has been idle.
-  On one connection, `select 1` took a median of 47 µs back to back, 303 µs
-  after a 5 ms pause and about 525 µs after a 50 ms pause. A small committed
-  insert took about 120 µs back to back, about 800 µs after a 5 ms pause and
-  about 1,180 µs after a 50 ms pause (3 rounds of 2,000 calls, 200 for the
-  50 ms gap; ad hoc script, not kept as an artifact). The receipt insert is
-  the first statement after the handler's pause, so it pays this cost on every
-  job.
+1. **The bare job cycle.** A loop calling the store directly (claim, receipt
+   insert, complete; 1,500 jobs, twice) with and without a 5 ms sleep where
+   the handler would run. Medians per step:
 
-Together these account for roughly 1 to 1.5 ms of that extra time. The rest is not
-explained yet. The likely candidates, none of them measured, are CPU power
-states on the VM and the claim and complete commits that follow the receipt
-also running slower than in a hot loop.
+   | Step | No pause, ms | 5 ms pause, ms | Difference, ms |
+   | --- | ---: | ---: | ---: |
+   | claim | 0.51 to 0.53 | 0.63 to 0.64 | +0.12 |
+   | sleep | 0 | 5.36 to 5.37 | +0.37 over 5 ms |
+   | receipt insert | 0.35 to 0.37 | 0.83 to 0.86 | +0.49 |
+   | complete | 0.44 to 0.46 | 0.61 to 0.64 | +0.18 |
+   | total | 1.34 to 1.39 | 7.55 to 7.66 | +1.25 over 5 ms |
+
+   Two causes, both measured: the sleep overshoots by about 0.37 ms, and
+   every database round trip is slower right after a pause, the first one
+   most. A separate check on one connection showed the same effect without
+   RelayQ: `select 1` took 47 µs back to back and 303 µs after a 5 ms pause;
+   a small committed insert 120 µs and about 800 µs.
+2. **The real worker, same session.** `relayq bench` with 1 worker, 2,000
+   jobs, 3 runs each: 1.79 ms per job with no handler work and 8.39 ms with
+   5 ms handlers, an extra 1.6 ms. Of that, the bare cycle above accounts for
+   1.25 ms. The remaining 0.35 ms is within the run-to-run spread of these
+   runs (an earlier pair in the same session gave 2.13 and 8.99 ms). Limiting
+   the Go runtime to one thread (`GOMAXPROCS=1`) changed nothing (8.46 ms),
+   so waking extra OS threads is not the cause.
+
+So the cost is the machine, not the queue: a timer that overshoots, and
+round trips that are slower after any idle period. Why the round trips slow
+down was not measured; CPU power-saving states on the VM are a plausible
+cause. It shrinks
+relative to the job as handlers get longer (90% of the ceiling at 50 ms).
+Nothing in RelayQ removes it; keeping a CPU busy just to stay warm would
+cost more than it saves.
 
 ## Waking idle workers: LISTEN/NOTIFY
 

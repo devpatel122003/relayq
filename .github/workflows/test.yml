@@ -152,6 +152,8 @@ jobs:
         run: sh scripts/restart-test.sh
       - name: Benchmark, 1,000 jobs, 5 repeats
         run: |
+          # restart-test.sh stops the cluster it started, so start it again.
+          sh scripts/local-pg.sh start
           eval "$(sh scripts/local-pg.sh env)"
           go run . bench --jobs 1000 --workers 1,4,10,16,32 --modes phased,concurrent --repeats 5 --out bench-results --label ci-1k
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
