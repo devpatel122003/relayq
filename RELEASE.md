@@ -31,7 +31,7 @@ on hosted CI, and nothing was pushed or published.
 | Operations page | `node scripts/capture.mjs` plus a keyboard pass in Chromium | see below |
 | Workflow file | read through; actions pinned to commit SHAs | **not run on GitHub**; valid file is not the same as a passing run |
 | Compose | `docker compose config` | parses; **never started** (no Docker daemon) |
-| Fresh checkout | see `docs/STATUS.md` | recorded there after the commit |
+| Fresh checkout | clone, README quick start, all of the above | pass after one fix to `scripts/local-pg.sh`; details in `docs/STATUS.md#fresh-checkout` |
 
 ## Operations page
 

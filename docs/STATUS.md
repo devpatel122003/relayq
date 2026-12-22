@@ -47,12 +47,33 @@ machine did not have; **not run** = deliberately skipped.
 | 7.2 | 390 px and 1440 px, keyboard, focus, states, reduced motion | pass | `RELEASE.md#operations-page`; screen reader not tested |
 | 7.3 | Real capture, social preview, metadata, release notes, article draft | pass | `docs/media/`, `docs/launch/` (nothing applied on GitHub) |
 | 7.4 | Interview notes | pass | `docs/INTERVIEW.md` |
-| 7.5 | Fresh checkout: format, vet, tests, demo, bench smoke | see below | |
+| 7.5 | Fresh checkout: format, vet, tests, demo, bench smoke | pass | see "Fresh checkout" below |
 | 7.5 | Compose start-up | blocked | no Docker daemon on this machine |
 
 ## Fresh checkout
 
-(Filled in after the commit; see the section appended below.)
+`git clone` of the branch at `1651970` into an empty scratch directory, with
+every `RELAYQ_*` variable unset first, then the README quick start
+(`sh scripts/local-pg.sh start && eval "$(sh scripts/local-pg.sh env)"`):
+
+| Step | Result |
+| --- | --- |
+| `go mod download`, `gofmt -l .`, `go vet ./...` | clean |
+| `RELAYQ_DISPOSABLE=yes RELAYQ_REQUIRE_DB=1 go test -race -count=1 ./...` | all 4 test packages `ok` |
+| `DISPOSABLE=yes sh demo.sh` | exit 0; `status=succeeded attempts=2 receipts=1`, receipt written by attempt 1 |
+| `go run . bench --jobs 200 --workers 1,4 --repeats 1 --warmup 0 --modes phased` | 2 runs, `valid=true`, `dirty: false` |
+| Python client tests | 4 passed |
+| TypeScript client, `npm ci && npm test` | 4 passed |
+| `sh scripts/restart-test.sh` | **failed at first**, then fixed and passed (below) |
+
+Defect found here: `local-pg.sh start` exited with an error when the cluster
+was already running, which is exactly the state the README quick start
+leaves. So `restart-test.sh` failed for anyone who followed the README first,
+and its exit trap would have stopped a cluster the user had started. Fixed:
+`start` keeps a running cluster, a new `status` command reports it, and
+`restart-test.sh` stops the cluster only if it started it. Rerun both ways
+(cluster already running, and stopped beforehand): `TestSurvivesDatabaseRestart`
+passed each time, and the cluster was left as found.
 
 ## Next actions
 
