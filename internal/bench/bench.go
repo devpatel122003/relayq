@@ -42,6 +42,8 @@ type Config struct {
 	Notify    []bool   // LISTEN/NOTIFY wake-ups on or off
 	Polls     []time.Duration
 	Rate      int // trickle mode: jobs enqueued per second
+	EnqBatch  int // concurrent mode: jobs per enqueue statement (1 = single-row Enqueue)
+	Producers int // concurrent mode: goroutines enqueueing in parallel
 	Repeats   int
 	Warmup    int
 	Seed      int64
@@ -67,6 +69,8 @@ type Record struct {
 	Notify     bool    `json:"notify"`
 	PollMS     float64 `json:"poll_ms"`
 	Rate       int     `json:"rate,omitempty"`
+	EnqBatch   int     `json:"enqueue_batch,omitempty"`
+	Producers  int     `json:"producers,omitempty"`
 	EnqueueS   float64 `json:"enqueue_s,omitempty"`
 	EnqueueRPS float64 `json:"enqueue_rate,omitempty"`
 	DrainS     float64 `json:"drain_s,omitempty"`
@@ -124,6 +128,8 @@ func Main(ctx context.Context, args []string, stdout io.Writer, log *slog.Logger
 	notify := fs.String("notify", "true", "true, false or true,false (LISTEN/NOTIFY wake-ups)")
 	polls := fs.String("poll", "20ms", "comma list of worker poll intervals")
 	rate := fs.Int("rate", 50, "trickle mode: jobs enqueued per second")
+	enqBatch := fs.Int("enqueue-batch", 100, "concurrent mode: jobs per enqueue statement (1 = single-row Enqueue, as an API call does)")
+	producers := fs.Int("producers", 1, "concurrent mode: goroutines enqueueing in parallel")
 	repeats := fs.Int("repeats", 1, "measured runs per configuration")
 	warmup := fs.Int("warmup", 200, "jobs in one untimed warmup run (0 = none)")
 	seed := fs.Int64("seed", 1, "seed for keys and jitter")
@@ -137,7 +143,7 @@ func Main(ctx context.Context, args []string, stdout io.Writer, log *slog.Logger
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	c := Config{Jobs: *jobs, Repeats: *repeats, Warmup: *warmup, Seed: *seed, HandlerMS: *handlerMS, Timeout: *timeout, Out: *out, Label: *label, Rate: *rate}
+	c := Config{Jobs: *jobs, Repeats: *repeats, Warmup: *warmup, Seed: *seed, HandlerMS: *handlerMS, Timeout: *timeout, Out: *out, Label: *label, Rate: *rate, EnqBatch: *enqBatch, Producers: *producers}
 	var err error
 	if c.Workers, err = ints(*workers); err != nil {
 		return err
@@ -168,6 +174,9 @@ func Main(ctx context.Context, args []string, stdout io.Writer, log *slog.Logger
 			return fmt.Errorf("bad --poll value %q", v)
 		}
 		c.Polls = append(c.Polls, d)
+	}
+	if c.EnqBatch < 1 || c.Producers < 1 {
+		return errors.New("--enqueue-batch and --producers must be at least 1")
 	}
 	if c.Rate < 1 {
 		return errors.New("--rate must be at least 1")
@@ -338,7 +347,7 @@ func collectMeta(ctx context.Context, s *store.Store, c Config, argv []string) m
 	return map[string]any{
 		"revision": cmdOut("git", "rev-parse", "HEAD"), "dirty": dirty != "" && dirty != "unknown", "dirty_files": dirty,
 		"schema_version": store.LatestVersion(), "seed": c.Seed, "jobs": c.Jobs, "workers": c.Workers, "pools": c.Pools,
-		"modes": c.Modes, "prepared": c.Prepared, "batch": c.Batch, "batch_writers": c.Writers, "notify": c.Notify, "poll": fmt.Sprint(c.Polls), "rate": c.Rate, "repeats": c.Repeats, "warmup_jobs": c.Warmup, "handler_ms": c.HandlerMS,
+		"modes": c.Modes, "prepared": c.Prepared, "batch": c.Batch, "batch_writers": c.Writers, "notify": c.Notify, "poll": fmt.Sprint(c.Polls), "rate": c.Rate, "enqueue_batch": c.EnqBatch, "producers": c.Producers, "repeats": c.Repeats, "warmup_jobs": c.Warmup, "handler_ms": c.HandlerMS,
 		"hardware": map[string]any{"cpu": cpu, "logical_cpus": runtime.NumCPU(), "memory": mem, "os": runtime.GOOS + "/" + runtime.GOARCH},
 		"go":       runtime.Version(), "postgres": pg, "go_sum_sha256": sum, "command": strings.Join(argv, " "),
 		"started_at": time.Now().UTC().Format(time.RFC3339),
@@ -348,7 +357,7 @@ func collectMeta(ctx context.Context, s *store.Store, c Config, argv []string) m
 			"activity_samples": "pg_stat_activity samples of bench backends every 50 ms, by state/wait_event"},
 		"definitions": map[string]string{
 			"phased":     "enqueue all jobs (batched INSERT, 500 per statement), then start workers and time until all succeed",
-			"concurrent": "start workers, then enqueue in batches of 100 as fast as possible; e2e = first enqueue to last success",
+			"concurrent": "start workers, then enqueue as fast as possible (enqueue_batch jobs per statement, from producers goroutines); e2e = first enqueue to last success",
 			"trickle":    "start workers, wait 1 s, then enqueue one job at a time at a fixed rate; claim_statements include empty polls",
 			"queue_wait": "job_attempts.started_at - eligible_at (database clock). In phased mode this is time spent in the backlog."},
 	}
@@ -381,6 +390,9 @@ func one(ctx context.Context, url string, c Config, k cfgKey, n, rep, order int,
 		Notify: k.notify, PollMS: float64(k.poll) / 1e6, Repeat: rep, OrderIndex: order, HandlerMS: c.HandlerMS, Activity: map[string]int{}}
 	if k.mode == "trickle" {
 		r.Rate = c.Rate
+	}
+	if k.mode == "concurrent" {
+		r.EnqBatch, r.Producers = c.EnqBatch, c.Producers
 	}
 	schema := store.RunSchema("bench")
 	r.RunID = schema
@@ -436,6 +448,47 @@ func one(ctx context.Context, url string, c Config, k cfgKey, n, rep, order int,
 			amu.Unlock()
 		}
 		return nil
+	}
+	// parallelEnqueue splits the jobs across producers; batch 1 uses the
+	// single-row Enqueue an API call runs, including its NOTIFY.
+	parallelEnqueue := func(batch, producers int) error {
+		var wg sync.WaitGroup
+		errs := make(chan error, producers)
+		per := (n + producers - 1) / producers
+		for w := 0; w < producers; w++ {
+			lo, hi := w*per, min((w+1)*per, n)
+			if lo >= hi {
+				break
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := lo; i < hi; i += batch {
+					j := min(i+batch, hi)
+					var ids []int64
+					if batch == 1 {
+						res, err := s.Enqueue(ctx, store.EnqueueParams{Queue: "bench", Key: keys[i], Payload: json.RawMessage(payloads[i])})
+						if err != nil {
+							errs <- err
+							return
+						}
+						ids = []int64{res.ID}
+					} else {
+						var err error
+						if ids, err = s.EnqueueBatch(ctx, "bench", keys[i:j], payloads[i:j]); err != nil {
+							errs <- err
+							return
+						}
+					}
+					amu.Lock()
+					accepted = append(accepted, ids...)
+					amu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		return <-errs
 	}
 	done := func() int { return int(p.Metrics().Finished.Value("bench", "succeeded")) }
 
@@ -530,7 +583,7 @@ from pg_stat_activity where application_name = $1 group by 1`, app)
 		swg.Add(1)
 		go sampler()
 		start := time.Now()
-		eerr := enqueue(100)
+		eerr := parallelEnqueue(c.EnqBatch, c.Producers)
 		r.EnqueueS = time.Since(start).Seconds()
 		r.EnqueueRPS = float64(n) / r.EnqueueS
 		err := waitAll()
