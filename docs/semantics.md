@@ -96,9 +96,14 @@ commit. Failures, releases and renewals are not batched. See
 the insert, so it is delivered only if the insert commits. Each worker
 process keeps one extra connection that `LISTEN`s and wakes one idle slot per
 new job (every slot for a batch, or after the listening connection
-reconnects, when notifications may have been missed). Slots still poll every
-`PollInterval`, because jobs that become due later (scheduled, retried) send
-no notification. With `NoListen`, slots find work only by polling.
+reconnects, when notifications may have been missed). The same notification
+is sent when a dead job is redriven, a schedule fires, a job is released at
+shutdown or after a lost claim reply, and when the reaper promotes delayed or
+retried jobs that have come due (so those start within one reap interval,
+at most 1 second, even with a long poll). Slots still poll every
+`PollInterval` as a safety net. With `NoListen`, slots find work only by
+polling. `TestDueAndRedrivenJobsWakeIdleWorker` covers the delayed and
+redriven cases with a 5 second poll.
 `TestEnqueueWakesIdleWorker` uses a 5 second poll and expects the job to
 start within 3 seconds; its control run without `LISTEN` must not.
 
@@ -113,11 +118,15 @@ counted, and the job keeps its place in the queue. If the claim never
 committed, the tokens match nothing and the call changes nothing. Recovered
 jobs are counted in `relayq_claims_recovered_total`.
 
-If the database cannot be reached for that call either (3 tries), the jobs
-wait for their leases to expire, as before. `TestLostClaimReplyIsReleasedAtOnce`
-makes the first claim commit and then report a connection error; with a
-30 second lease the pool must still finish within a few seconds, batched and
-unbatched. Without the release it waits for the lease and fails.
+If the database cannot be reached for that call either (3 quick tries), the
+worker keeps the tokens and retries on every reap tick until the leases
+would have expired. Only if the database stays unreachable for the whole
+lease do the jobs fall back to the reaper, like any crashed worker's jobs,
+and lose that attempt. `TestLostClaimReplyIsReleasedAtOnce` makes the first
+claim commit and then report a connection error; with a 30 second lease the
+pool must still finish within a few seconds, batched and unbatched.
+`TestLostClaimReplyReleasedOnceDatabaseAnswers` also makes the first six
+release calls fail. Both fail with their fix removed.
 
 ## Leases and heartbeats
 
@@ -246,8 +255,9 @@ another worker (`TestHeartbeatCancelsAtDeadlineWhenRenewalsFail`).
   crash after the work but before the acknowledgement). Fencing protects the
   job row; side effects need their own idempotency key, like the demo's
   receipt.
-- **Lost claim reply while the database is unreachable.** Covered above:
-  the jobs wait for lease expiry and lose one attempt.
+- **Lost claim reply while the database stays down for a whole lease.**
+  Covered above: the reaper takes the jobs back, like a crashed worker's,
+  and that attempt counts.
 - **Resets refuse rather than clean up.** `demo-reset` and the test helpers
   drop only the tables and function RelayQ's migrations create, then the
   schema with `RESTRICT`, in one transaction. If anything else lives in the

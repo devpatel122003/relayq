@@ -317,13 +317,14 @@ with u as (
     finished_at = case when cancel_requested then now() end,
     attempts = greatest(attempts - 1, 0),
     run_at=now(), lease_token=null, lease_expires_at=null, last_error=$3, updated_at=now()
-  where `+owned+` returning id, attempt_seq, status),
+  where `+owned+` returning id, attempt_seq, status, queue),
 a as (update job_attempts t set finished_at=clock_timestamp(),
         outcome = case when u.status='cancelled' then 'cancelled' else 'released' end, error=$3
       from u where t.job_id=u.id and t.attempt=u.attempt_seq),
 e as (insert into job_events(job_id, attempt, kind, detail)
-  select id, attempt_seq, case when status='cancelled' then 'cancelled' else 'released' end, jsonb_build_object('reason',$3::text) from u)
-select id from u`, l.ID, l.Token, reason).Scan(&id)
+  select id, attempt_seq, case when status='cancelled' then 'cancelled' else 'released' end, jsonb_build_object('reason',$3::text) from u),
+n as (select pg_notify($4, queue) from u where status='ready' and $5)
+select id from u, (select count(*) from n) z`, l.ID, l.Token, reason, s.Schema, s.notify).Scan(&id)
 	return s.fenced(ctx, l, "release", err)
 }
 
@@ -343,13 +344,14 @@ with u as (
     attempts = greatest(attempts - 1, 0),
     lease_token=null, lease_expires_at=null, last_error=$2, updated_at=now()
   where lease_token = any($1::uuid[]) and status='running' and lease_expires_at > clock_timestamp()
-  returning id, attempt_seq, status),
+  returning id, attempt_seq, status, queue),
 a as (update job_attempts t set finished_at=clock_timestamp(),
         outcome = case when u.status='cancelled' then 'cancelled' else 'released' end, error=$2
       from u where t.job_id=u.id and t.attempt=u.attempt_seq),
 e as (insert into job_events(job_id, attempt, kind, detail)
-  select id, attempt_seq, case when status='cancelled' then 'cancelled' else 'released' end, jsonb_build_object('reason',$2::text) from u)
-select count(*) from u`, pq.Array(tokens), reason).Scan(&n)
+  select id, attempt_seq, case when status='cancelled' then 'cancelled' else 'released' end, jsonb_build_object('reason',$2::text) from u),
+w as (select pg_notify($3, queue || ' *') from (select distinct queue from u where status='ready') q where $4)
+select count(*) from u, (select count(*) from w) z`, pq.Array(tokens), reason, s.Schema, s.notify).Scan(&n)
 	return n, err
 }
 
@@ -415,14 +417,21 @@ select count(*) from u`, p.Batch, p.RetryBase.Seconds(), p.RetryCap.Seconds()).S
 		}
 	}
 	for round := 0; round < p.MaxRounds; round++ {
-		res, err := s.hotExec(ctx, `
-update jobs set status='ready', updated_at=now() where id in (
-  select id from jobs where status='scheduled' and run_at <= now() order by run_at limit $1 for update skip locked)`, p.Batch)
+		// Promoted jobs (retries, delayed jobs) also wake listening workers,
+		// so with a long poll interval they still start within one reap
+		// interval of becoming due.
+		var n int
+		err := s.hotRow(ctx, `
+with u as (
+  update jobs set status='ready', updated_at=now() where id in (
+    select id from jobs where status='scheduled' and run_at <= now() order by run_at limit $1 for update skip locked)
+  returning queue),
+w as (select pg_notify($2, queue || ' *') from (select distinct queue from u) q where $3)
+select count(*) from u, (select count(*) from w) z`, p.Batch, s.Schema, s.notify).Scan(&n)
 		if err != nil {
 			return r, err
 		}
-		n, _ := res.RowsAffected()
-		r.Promoted += int(n)
+		r.Promoted += n
 		if int(n) < p.Batch {
 			break
 		}

@@ -145,6 +145,12 @@ values($1,$2,$3::jsonb,$4,$5,$6,'ready',$7) on conflict (queue,key) do nothing r
 		if _, err := tx.ExecContext(ctx, `update schedules set next_run_at=$2, updated_at=now() where name=$1`, d.sc.Name, next); err != nil {
 			return 0, err
 		}
+		if len(times) > 0 && s.notify {
+			// Delivered at commit, together with the new jobs.
+			if _, err := tx.ExecContext(ctx, `select pg_notify($1, $2)`, s.Schema, d.sc.Queue+" *"); err != nil {
+				return 0, err
+			}
+		}
 	}
 	return created, tx.Commit()
 }

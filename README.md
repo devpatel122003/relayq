@@ -233,8 +233,8 @@ Three decisions carry most of the design:
 - The operations overview scans tables for counts and percentiles. That is
   fine at the sizes tested here (up to 100,000 jobs) but will not be at
   hundreds of millions of rows.
-- If the database is unreachable when a claim reply is lost, those jobs wait
-  for lease expiry and lose one attempt.
+- If a claim reply is lost and the database then stays unreachable for a
+  whole lease, those jobs are recovered by the reaper and lose one attempt.
 - Migration 0002 renames columns, so stop old workers before migrating.
 
 ## Quick start

@@ -231,9 +231,10 @@ func (s *Store) Redrive(ctx context.Context, id int64, actor, reason string) err
 with u as (
   update jobs set status='ready', attempts=0, run_at=now(), last_error=null, cancel_requested=false,
     finished_at=null, redrive_count=redrive_count+1, updated_at=now()
-  where id=$1 and status='dead' returning id, attempt_seq),
-e as (insert into job_events(job_id, attempt, kind, detail) select id, attempt_seq, 'redriven', $2::jsonb from u)
-select id from u`, id, string(detail)).Scan(&got)
+  where id=$1 and status='dead' returning id, attempt_seq, queue),
+e as (insert into job_events(job_id, attempt, kind, detail) select id, attempt_seq, 'redriven', $2::jsonb from u),
+n as (select pg_notify($3, queue) from u where $4)
+select id from u, (select count(*) from n) z`, id, string(detail), s.Schema, s.notify).Scan(&got)
 	if errors.Is(err, sql.ErrNoRows) {
 		if _, gerr := s.Get(ctx, id); errors.Is(gerr, ErrNotFound) {
 			return ErrNotFound

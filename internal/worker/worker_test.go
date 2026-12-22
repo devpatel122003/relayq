@@ -698,3 +698,41 @@ func TestEnqueueWakesIdleWorker(t *testing.T) {
 		}
 	}
 }
+
+// Jobs that become ready without an enqueue (a delayed job coming due, a
+// redriven dead job) also wake a listening worker, instead of waiting for
+// its 5 second poll.
+func TestDueAndRedrivenJobsWakeIdleWorker(t *testing.T) {
+	s := testdb.New(t, 4)
+	c := cfg("demo")
+	c.PollInterval = 5 * time.Second
+	p := pool(t, s, c, demoHandlers())
+	ctx, cancel := context.WithCancel(bg)
+	done := make(chan struct{})
+	go func() { p.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	time.Sleep(500 * time.Millisecond) // every slot has polled once and is asleep
+
+	waitFor := func(what string, id int64, ok func(store.Job) bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if j, _ := s.Get(bg, id); ok(j) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		j, _ := s.Get(bg, id)
+		t.Fatalf("%s: not picked up within 3s of becoming ready (%s, attempt %d)", what, j.Status, j.AttemptSeq)
+	}
+	delayed := enqueue(t, s, "demo", "later", `{"i":1}`, func(p *store.EnqueueParams) { p.Delay = 300 * time.Millisecond })
+	waitFor("delayed job", delayed, func(j store.Job) bool { return j.Status == store.Succeeded })
+
+	dead := enqueue(t, s, "demo", "poison", `"poison"`, func(p *store.EnqueueParams) { p.MaxAttempts = 1 })
+	waitFor("poison job", dead, func(j store.Job) bool { return j.Status == store.Dead })
+	time.Sleep(300 * time.Millisecond) // slots idle again
+	if err := s.Redrive(bg, dead, "test", "retry"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("redriven job", dead, func(j store.Job) bool { return j.AttemptSeq == 2 && j.Status == store.Dead })
+}

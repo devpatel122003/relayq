@@ -131,3 +131,51 @@ func TestLostClaimReplyIsReleasedAtOnce(t *testing.T) {
 		}
 	}
 }
+
+// If the database cannot be reached when a claim reply is lost, the worker
+// keeps the tokens and retries the release in the background, so the jobs
+// still come back without waiting for the 30 second lease and without
+// spending an attempt.
+func TestLostClaimReplyReleasedOnceDatabaseAnswers(t *testing.T) {
+	s := testdb.New(t, 4)
+	r, err := s.Enqueue(context.Background(), store.EnqueueParams{Queue: "q", Key: "k", Payload: []byte(`1`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(s, Config{Queues: []string{"q"}, Concurrency: 1, Lease: 30 * time.Second, PollInterval: 20 * time.Millisecond,
+		ReapInterval: 100 * time.Millisecond, ExitWhenIdle: true, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
+		map[string]Handler{"*": func(context.Context, *Job) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lost atomic.Bool
+	p.claimN = func(ctx context.Context, q string, o store.ClaimOptions, n int) ([]*store.Lease, error) {
+		ls, err := s.ClaimN(ctx, q, o, n)
+		if err == nil && len(ls) > 0 && lost.CompareAndSwap(false, true) {
+			return nil, errors.New("read tcp: connection reset by peer")
+		}
+		return ls, err
+	}
+	var calls atomic.Int32
+	p.releaseFn = func(ctx context.Context, toks []string, reason string) (int, error) {
+		if calls.Add(1) <= 6 { // the 3 immediate tries and 3 background ones fail
+			return 0, errors.New("dial tcp: connection refused")
+		}
+		return s.ReleaseClaims(ctx, toks, reason)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("pool waited for the lease instead of retrying the release")
+	}
+	j, err := s.Get(context.Background(), r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Status != store.Succeeded || j.Attempts != 1 || j.AttemptSeq != 2 || calls.Load() < 7 {
+		t.Fatalf("%s attempts=%d seq=%d release calls=%d", j.Status, j.Attempts, j.AttemptSeq, calls.Load())
+	}
+}

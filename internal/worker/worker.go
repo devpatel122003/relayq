@@ -101,22 +101,25 @@ type Config struct {
 
 // Pool is a set of worker slots sharing one store.
 type Pool struct {
-	cfg      Config
-	s        *store.Store
-	handlers map[string]Handler
-	log      *slog.Logger
-	m        *obs.WorkerMetrics
-	sems     map[string]chan struct{}
-	inFlight atomic.Int64
-	claims   atomic.Uint64
-	stopping atomic.Bool
-	abandon  chan struct{} // closed when Run gives up on handlers that ignore cancellation
-	claimG   *group[string, *store.Lease]
-	doneG    *group[*store.Lease, struct{}]
-	wakeups  chan struct{}                                                                  // pending wake-ups, one per idle slot to wake
-	renew    func(context.Context, *store.Lease, time.Duration) (bool, error)               // s.Renew; replaced in tests
-	claimFn  func(q string) (*store.Lease, error)                                           // p.claim; replaced in tests
-	claimN   func(context.Context, string, store.ClaimOptions, int) ([]*store.Lease, error) // s.ClaimN; replaced in tests
+	cfg       Config
+	s         *store.Store
+	handlers  map[string]Handler
+	log       *slog.Logger
+	m         *obs.WorkerMetrics
+	sems      map[string]chan struct{}
+	inFlight  atomic.Int64
+	claims    atomic.Uint64
+	stopping  atomic.Bool
+	abandon   chan struct{} // closed when Run gives up on handlers that ignore cancellation
+	claimG    *group[string, *store.Lease]
+	doneG     *group[*store.Lease, struct{}]
+	wakeups   chan struct{}                                                    // pending wake-ups, one per idle slot to wake
+	renew     func(context.Context, *store.Lease, time.Duration) (bool, error) // s.Renew; replaced in tests
+	claimFn   func(q string) (*store.Lease, error)                             // p.claim; replaced in tests
+	releaseFn func(context.Context, []string, string) (int, error)             // s.ReleaseClaims; replaced in tests
+	pmu       sync.Mutex
+	pending   []pendingRelease                                                               // claims to release once the database answers again
+	claimN    func(context.Context, string, store.ClaimOptions, int) ([]*store.Lease, error) // s.ClaimN; replaced in tests
 
 	rmu sync.Mutex
 	rng *rand.Rand
@@ -190,6 +193,7 @@ func New(s *store.Store, cfg Config, handlers map[string]Handler) (*Pool, error)
 	p.renew = s.Renew
 	p.claimFn = p.claim
 	p.claimN = s.ClaimN
+	p.releaseFn = s.ReleaseClaims
 	batch := max(cfg.Concurrency, 1)
 	p.claimG = &group[string, *store.Lease]{max: batch, par: cfg.BatchWriters, write: p.claimBatch}
 	p.doneG = &group[*store.Lease, struct{}]{max: batch, par: cfg.BatchWriters, write: p.completeBatch}
@@ -427,19 +431,60 @@ func (p *Pool) claimJobs(q string, o store.ClaimOptions, n int) ([]*store.Lease,
 
 func (p *Pool) releaseClaims(tokens []string, cause error) {
 	for i, wait := 0, 50*time.Millisecond; i < 3; i, wait = i+1, wait*4 {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		n, err := p.s.ReleaseClaims(ctx, tokens, "claim reply lost: "+cause.Error())
-		cancel()
-		if err == nil {
-			if n > 0 {
-				p.m.ClaimsRecovered.Add(float64(n))
-				p.log.Warn("claim committed but its reply was lost; released the jobs", "jobs", n, "err", cause)
-			}
+		if p.tryRelease(tokens, cause.Error()) {
 			return
 		}
 		time.Sleep(wait)
 	}
-	p.log.Warn("could not release a possibly committed claim; its leases will expire", "err", cause)
+	// The database is unreachable. Keep the tokens and let the reap loop
+	// retry until the leases would have expired anyway; after that the
+	// reaper owns these jobs.
+	p.pmu.Lock()
+	p.pending = append(p.pending, pendingRelease{tokens: tokens, cause: cause.Error(), until: time.Now().Add(p.cfg.Lease)})
+	p.pmu.Unlock()
+	p.log.Warn("could not release a possibly committed claim yet; will retry until its leases expire", "err", cause)
+}
+
+type pendingRelease struct {
+	tokens []string
+	cause  string
+	until  time.Time
+}
+
+func (p *Pool) tryRelease(tokens []string, cause string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	n, err := p.releaseFn(ctx, tokens, "claim reply lost: "+cause)
+	cancel()
+	if err != nil {
+		return false
+	}
+	if n > 0 {
+		p.m.ClaimsRecovered.Add(float64(n))
+		p.log.Warn("claim committed but its reply was lost; released the jobs", "jobs", n, "err", cause)
+	}
+	return true
+}
+
+// retryReleases runs on the reap loop's timer.
+func (p *Pool) retryReleases() {
+	p.pmu.Lock()
+	list := p.pending
+	p.pending = nil
+	p.pmu.Unlock()
+	var keep []pendingRelease
+	for _, r := range list {
+		if time.Now().After(r.until) {
+			continue // expired: the reaper recovers these jobs
+		}
+		if !p.tryRelease(r.tokens, r.cause) {
+			keep = append(keep, r)
+		}
+	}
+	if keep != nil {
+		p.pmu.Lock()
+		p.pending = append(p.pending, keep...)
+		p.pmu.Unlock()
+	}
 }
 
 // claimBatch claims for every queued request with one statement per queue.
@@ -682,6 +727,7 @@ func (p *Pool) heartbeat(l *store.Lease, claimStarted time.Time, cancel context.
 func (p *Pool) reapLoop(ctx context.Context) {
 	wait := p.cfg.ReapInterval
 	for sleep(ctx, p.jitter(wait, 0.2)) {
+		p.retryReleases()
 		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		r, err := p.s.Reap(rctx, store.ReapParams{Batch: p.cfg.ReapBatch, RetryBase: p.cfg.RetryBase, RetryCap: p.cfg.RetryCap})
 		cancel()
