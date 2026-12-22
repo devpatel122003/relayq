@@ -89,3 +89,32 @@ func TestAPI(t *testing.T) {
 		t.Fatal()
 	}
 }
+
+// Characterization tests pin the pre-refactor HTTP contract so the rewrite can
+// be checked against it.
+func TestCharacterizeContract(t *testing.T) {
+	open()
+	defer db.Close()
+	reset()
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		api().ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return w
+	}
+	for _, body := range []string{`{}`, `{"queue":"x"}`, `{"queue":"x","key":"k"}`, `not json`} {
+		if c := call("POST", "/jobs", body).Code; c != 400 {
+			t.Fatalf("%s: got %d want 400", body, c)
+		}
+	}
+	a := call("POST", "/jobs", `{"queue":"x","key":"k","payload":{"a":1,"b":2}}`).Body.String()
+	b := call("POST", "/jobs", `{"queue":"x","key":"k","payload":{"b":2,"a":1}}`).Body.String()
+	if a != b || !strings.Contains(a, `"id":1`) {
+		t.Fatalf("same payload with different key order should return the original id: %q %q", a, b)
+	}
+	if c := call("GET", "/jobs/999", "").Code; c != 404 {
+		t.Fatalf("unknown id: got %d", c)
+	}
+	if s := call("GET", "/jobs/1", "").Body.String(); !strings.Contains(s, `"status":"ready"`) {
+		t.Fatal(s)
+	}
+}
