@@ -65,9 +65,14 @@ jobs:
           grep -q "status=succeeded  attempts=2  receipts=1" demo.out
       - name: Refuses an unmarked database
         run: |
+          # Built binary, not go run: go run reports a child's exit 3 as its own exit 1.
+          go build -o "$RUNNER_TEMP/relay" .
           set +e
-          RELAYQ_DATABASE_URL="$RELAYQ_UNMARKED_DATABASE_URL" RELAYQ_SCHEMA=relayq_demo go run . demo-reset
-          test $? = 3
+          RELAYQ_DATABASE_URL="$RELAYQ_UNMARKED_DATABASE_URL" RELAYQ_SCHEMA=relayq_demo "$RUNNER_TEMP/relay" demo-reset
+          code=$?
+          set -e
+          echo "exit code $code"
+          test "$code" = 3
       - name: Benchmark smoke (tiny, not a measurement)
         run: go run . bench --jobs 200 --workers 1,4 --modes phased,concurrent --repeats 1 --warmup 0 --out "$RUNNER_TEMP/bench"
 
