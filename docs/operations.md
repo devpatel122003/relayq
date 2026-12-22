@@ -6,8 +6,8 @@
 | --- | --- | --- |
 | `relayq migrate` | applies `internal/store/migrations/*.sql` in order, each in a transaction under an advisory lock | 2 |
 | `relayq api` | HTTP API, operations page at `/`, `/metrics`, `/healthz` on 127.0.0.1:8080 | 8 |
-| `relayq worker` | claims and runs jobs; also runs the reaper, the scheduler and the worker heartbeat | concurrency + 4 |
-| `relayq drain` | a worker that exits once its queues have no ready, running or scheduled jobs (a job scheduled for later keeps it running; see [known gaps](semantics.md#known-gaps)) | concurrency + 4 |
+| `relayq worker` | claims and runs jobs; also runs the reaper, the scheduler and the worker heartbeat | concurrency + 4, plus 1 for `LISTEN` |
+| `relayq drain` | a worker that exits once its queues have no ready or running jobs and none due within `--idle-horizon` (default: the retry cap) | concurrency + 4, plus 1 for `LISTEN` |
 
 `api` and `worker` refuse to start unless the schema is at the version the
 binary expects, so a half-migrated schema is never used. Stop old workers
@@ -56,7 +56,8 @@ Worker process (`relayq worker --metrics-addr 127.0.0.1:9101`):
 `relayq_heartbeat_errors_total{queue}`, `relayq_db_errors_total{op}`,
 `relayq_reaped_total`, `relayq_write_statements_total{op}` (claim and complete
 statements sent; divide by `relayq_attempts_finished_total` to see how well
-batching works), `relayq_in_flight{queue}`,
+batching works), `relayq_claims_recovered_total` (jobs released right after
+a claim whose reply was lost), `relayq_in_flight{queue}`,
 `relayq_queue_wait_seconds{queue}` (histogram), `relayq_handler_seconds{queue}` (histogram).
 
 Job IDs never appear in labels, so the number of series is bounded by queues
@@ -96,6 +97,7 @@ scheduler loop. See [semantics.md](semantics.md#recurring-jobs).
 | `DATABASE_URL` is ignored; only `RELAYQ_DATABASE_URL` (and `RELAYQ_TEST_DATABASE_URL` for tests) is read | `internal/store/store.go`, `internal/testdb` |
 | Opening a store runs no DDL; `migrate` is explicit | `store.Open` |
 | Dropping anything needs all of: `RELAYQ_DISPOSABLE=yes`, database comment `relayq:disposable`, a non-superuser role, and a schema named `relayq_demo*`, `relayq_bench_*` or `relayq_test_*` | `internal/store/safety.go` |
+| A reset drops only RelayQ's own tables, then the schema with `RESTRICT`; anything else in or depending on the schema makes it refuse and roll back | `Store.DropSchema`, `TestDropSchemaRefusesForeignObjects` |
 | Tests and benchmark runs each create their own schema and drop it afterwards | `internal/testdb`, `internal/bench` |
 
 `TestRefusesUnmarkedDatabase` checks refusal against an unmarked database and

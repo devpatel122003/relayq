@@ -22,7 +22,7 @@ Bench output on this machine (one pass each, no warmup, enqueue excluded):
 {"age":0,"completed":1000,"dead":0,"expired":0,"p95_seconds":0.23478939999999998,"pool_wait_ns":0,"rate":3863.6386835757735,"ready":0,"receipts":1000,"retries":0,"running":0,"total":1000,"workers":10}
 ```
 
-These rates are about 4.5x to 5.5x the numbers in `results.jsonl` (265, 554, 803
+These rates are about 4.5x to 5.5x the numbers in `v1-results.jsonl` (265, 554, 803
 jobs/s). The earlier run was on a different machine with other tests running,
 so the two sets are not comparable. Neither is used as a headline result.
 

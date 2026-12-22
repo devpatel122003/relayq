@@ -34,7 +34,9 @@ def load(folder):
 
 def kind(run):
     n = run["name"]
-    for k in ("smoke-1k", "prepare-ab", "pool-sweep-10k", "char-100k", "batch-ab-10k", "batch-ab-100k",
+    if "-regress" in n:
+        return "regress" + n.rsplit("-regress", 1)[1]
+    for k in ("trickle-50", "smoke-1k", "prepare-ab", "pool-sweep-10k", "char-100k", "batch-ab-10k", "batch-ab-100k",
               "handler-5ms", "handler-50ms-low", "handler-50ms-high"):
         if n.endswith(k):
             return k
@@ -142,7 +144,7 @@ def line_chart(path, title, subtitle, series, xlabel, ylabel, xs, log_x=True):
     path.write_text("\n".join(o) + "\n")
 
 
-def bar_chart(path, title, subtitle, bars, ylabel):
+def bar_chart(path, title, subtitle, bars, ylabel, digits=0):
     """bars: list of (group, label, color, median, min, max)."""
     W, H, L, R, T, B = 720, 360, 70, 30, 64, 70
     pw, ph = W - L - R, H - T - B
@@ -171,7 +173,7 @@ def bar_chart(path, title, subtitle, bars, ylabel):
             o.append(f'<path d="M{x:.1f},{T+ph} V{y+4:.1f} q0,-4 4,-4 h{bw-8:.1f} q4,0 4,4 V{T+ph} Z" fill="{color}"/>')
             cx = x + bw / 2
             o.append(f'<line x1="{cx:.1f}" x2="{cx:.1f}" y1="{Y(lo):.1f}" y2="{Y(hi):.1f}" stroke="{INK}" stroke-width="1.5"/>')
-            o.append(f'<text x="{cx:.1f}" y="{Y(hi)-6:.1f}" font-size="11" fill="{INK}" text-anchor="middle">{med:,.0f}</text>')
+            o.append(f'<text x="{cx:.1f}" y="{Y(hi)-6:.1f}" font-size="11" fill="{INK}" text-anchor="middle">{med:,.{digits}f}</text>')
             o.append(f'<text x="{cx:.1f}" y="{T+ph+16}" font-size="11" fill="{INK2}" text-anchor="middle">{label}</text>')
         o.append(f'<text x="{L+gi*slot+slot/2:.1f}" y="{T+ph+36}" font-size="12" fill="{INK}" text-anchor="middle">{g}</text>')
     o.append(f'<line x1="{L}" x2="{L+pw}" y1="{T+ph}" y2="{T+ph}" stroke="{INK2}"/>')
@@ -292,6 +294,40 @@ def section_handler(ms, folders):
     return out, g, ws, jobs
 
 
+def section_trickle(run):
+    rs = run["runs"]
+    g = groups(rs, ["workers", "poll_ms", "notify"])
+    r0 = rs[0]
+    out = [f"### Waking idle workers: one job at a time, {r0['rate']} jobs/s, pool of {r0['pool']}", "",
+           f"{r0['jobs']:,} jobs per run, enqueued one by one at a steady {r0['rate']} jobs/s (trickle mode), so workers are idle most of the time. "
+           + provenance(run), "",
+           "Queue wait = claim time minus enqueue time, by database clock. Claim statements per job include the empty polls an idle worker sends.", "",
+           "| Workers | Poll interval | LISTEN wake-ups | Queue wait p50, ms | Queue wait p95, ms | Claim statements per job |",
+           "| ---: | ---: | --- | ---: | ---: | ---: |"]
+    for (w, poll, nt), v in g.items():
+        cs = statistics.median(r["claim_statements"] / r["jobs"] for r in v)
+        out.append(f"| {w} | {poll:,.0f} ms | {'on' if nt else 'off'} | {fmt(stat(v, 'wait_p50_ms'), 1)} | {fmt(stat(v, 'wait_p95_ms'), 1)} | {cs:.2f} |")
+    return out, g
+
+
+def section_regress(folders):
+    """Same benchmark, old and new revision, run in turn (A, B, A, B)."""
+    revs = list(dict.fromkeys(f["meta"]["revision"][:12] for f in folders))
+    rs = [dict(r, rev=f["meta"]["revision"][:12]) for f in folders for r in f["runs"]]
+    g = groups(rs, ["workers", "rev"])
+    ws = sorted({k[0] for k in g})
+    old, new = revs[0], revs[1]
+    out = ["### Regression check: claim changes against the previous revision", "",
+           f"Phased drain of {rs[0]['jobs']:,} jobs, pool of {rs[0]['pool']}. `{old}` (before) and `{new}` (after the lost-reply and "
+           f"LISTEN changes) were run in turn, one revision after the other, {len(folders)} folders in all. Raw data: "
+           + ", ".join(f"[{i + 1}]({f['path']}/runs.jsonl)" for i, f in enumerate(folders)) + ".", "",
+           f"| Workers | Runs per revision | `{old}`, jobs/s | `{new}`, jobs/s | Change |", "| ---: | ---: | ---: | ---: | ---: |"]
+    for w in ws:
+        a, b = stat(g[(w, old)], "drain_rate"), stat(g[(w, new)], "drain_rate")
+        out.append(f"| {w} | {a['n']} | {fmt(a)} | {fmt(b)} | {b['median']/a['median']:.2f}x |")
+    return out
+
+
 def replace_block(path, name, body):
     text = path.read_text()
     begin, end = f"<!-- {name}:begin -->", f"<!-- {name}:end -->"
@@ -325,7 +361,7 @@ def main(folders):
                    [("p50", BLUE, [(k[0],) + tuple(stat(v, 'wait_p50_ms')[f] for f in ('median', 'min', 'max')) for k, v in co.items()]),
                     ("p95", ORANGE, [(k[0],) + tuple(stat(v, 'wait_p95_ms')[f] for f in ('median', 'min', 'max')) for k, v in co.items()])],
                    "workers (log scale)", "milliseconds", xs)
-        charts.append("![Queue wait p50 and p95 vs worker count, 1,000 jobs](docs/bench/queue-wait-1k.svg)")
+
     if "char-100k" in runs:
         s, g = section_char(runs["char-100k"])
         md += s + ["", "![Drain rate vs workers, 100,000 jobs](docs/bench/throughput-100k.svg)", ""]
@@ -334,11 +370,7 @@ def main(folders):
                    f"{runs['char-100k']['meta']['repeats']} repeats per point; phased mode (all jobs enqueued first)",
                    [("drain (phased)", BLUE, [(k[0],) + tuple(stat(v, 'drain_rate')[f] for f in ('median', 'min', 'max')) for k, v in g.items()])],
                    "workers (log scale)", "jobs per second", xs)
-        charts.insert(0, "![Drain rate vs worker count, 100,000 jobs](docs/bench/throughput-100k.svg)")
-        one = stat(g[(xs[0],)], "drain_rate")
-        rest = ", ".join(f"{w}: {stat(g[(w,)], 'drain_rate')['median']:,.0f}" for w in xs[1:])
-        headline.append(f"| 100,000 jobs, phased drain, median jobs/s by worker count | {xs[0]} worker: {one['median']:,.0f} | {rest} "
-                        f"| [raw]({runs['char-100k']['path']}/runs.jsonl) |")
+
     if "pool-sweep-10k" in runs:
         s, g = section_pool(runs["pool-sweep-10k"])
         md += s + ["", "![Drain rate vs pool size](docs/bench/pool-sweep.svg)", ""]
@@ -358,9 +390,9 @@ def main(folders):
         bar_chart(OUT / "prepare-ab.svg", "Prepared hot-path statements, drain rate",
                   f"{runs['prepare-ab']['runs'][0]['jobs']:,} jobs, {runs['prepare-ab']['meta']['repeats']} repeats each, alternating order, pool 12",
                   bars, "jobs per second")
-        for w in sorted({k[0] for k in g}):
+        for w in sorted({k[0] for k in g})[:1]:
             a, b = stat(g[(w, False)], "drain_rate"), stat(g[(w, True)], "drain_rate")
-            headline.append(f"| Prepared vs unprepared, {w} worker{'s' if w > 1 else ''} | {a['median']:,.0f} jobs/s | {b['median']:,.0f} jobs/s "
+            headline.append(f"| Prepared vs unprepared statements, {w} worker{'s' if w > 1 else ''}, drain rate | {a['median']:,.0f} jobs/s | {b['median']:,.0f} jobs/s "
                             f"({b['median']/a['median']:.2f}x) | [raw]({runs['prepare-ab']['path']}/runs.jsonl) |")
     for kb, fig in (("batch-ab-10k", "batch-ab-10k.svg"), ("batch-ab-100k", None)):
         if kb not in runs:
@@ -370,14 +402,15 @@ def main(folders):
         colors = {"none": ORANGE, "complete": AQUA, "all": BLUE}
         if fig:
             md += [f"![Drain rate with and without batching](docs/bench/{fig})", ""]
+            charts.append(f"![Drain rate with and without batching](docs/bench/{fig})")
             line_chart(OUT / fig, f"Drain rate with and without write batching ({runs[kb]['runs'][0]['jobs']:,} jobs, pool {runs[kb]['runs'][0]['pool']})",
                        f"{runs[kb]['meta']['repeats']} repeats per point, alternating order; same machine and revision",
                        [({"none": "no batching", "complete": "completions", "all": "both batched"}[m], colors[m], [(w,) + tuple(stat(g[(w, m)], 'drain_rate')[f] for f in ('median', 'min', 'max')) for w in ws]) for m in modes],
                        "workers (log scale)", "jobs per second", ws)
         for w in ws:
             a, b = stat(g[(w, "none")], "drain_rate"), stat(g[(w, "all")], "drain_rate")
-            if kb == "batch-ab-100k":
-                headline.insert(sum(1 for h in headline if h.startswith("| Batched")), f"| Batched claims and completions, 100,000 jobs, {w} workers | {a['median']:,.0f} jobs/s | {b['median']:,.0f} jobs/s "
+            if kb == "batch-ab-100k" and w == max(ws):
+                headline.insert(0, f"| Batched claims and completions, {w} workers, 100,000 jobs, drain rate | {a['median']:,.0f} jobs/s | {b['median']:,.0f} jobs/s "
                                 f"({b['median']/a['median']:.2f}x) | [raw]({runs[kb]['path']}/runs.jsonl) |")
     for ms, keys in ((5, ["handler-5ms"]), (50, ["handler-50ms-low", "handler-50ms-high"])):
         folders = [runs[k] for k in keys if k in runs]
@@ -389,9 +422,34 @@ def main(folders):
         series = [("ceiling", INK2, [(w, w * 1000 / ms, w * 1000 / ms, w * 1000 / ms) for w in ws])]
         for m, label, color in (("none", "no batching", ORANGE), ("all", "batched", BLUE)):
             series.append((label, color, [(w,) + tuple(stat(g[(w, m)], 'drain_rate')[f] for f in ('median', 'min', 'max')) for w in ws]))
+        if ms == 5:
+            w = max(ws)
+            a, b = stat(g[(w, "none")], "drain_rate"), stat(g[(w, "all")], "drain_rate")
+            headline.append(f"| Batching with 5 ms handlers, {w} workers, drain rate | {a['median']:,.0f} jobs/s | {b['median']:,.0f} jobs/s "
+                            f"({b['median']/a['median']:.2f}x) | [raw]({folders[0]['path']}/runs.jsonl) |")
         line_chart(OUT / fig, f"Drain rate with {ms} ms handlers, pool {folders[0]['runs'][0]['pool']}",
                    f"{folders[0]['meta']['repeats']} repeats per point, alternating order; grey line = workers × 1000 / {ms}",
                    series, "workers (log scale)", "jobs per second", ws)
+    if "trickle-50" in runs:
+        s, g = section_trickle(runs["trickle-50"])
+        md += s + ["", "![Queue wait with and without LISTEN wake-ups](docs/bench/wakeups.svg)", ""]
+        bars = []
+        for w in sorted({k[0] for k in g}):
+            for poll, nt, label, color in ((250, False, "250 ms", ORANGE), (20, False, "20 ms", AQUA), (250, True, "LISTEN", BLUE)):
+                st = stat(g[(w, float(poll), nt)], "wait_p50_ms")
+                bars.append((f"{w} workers", label, color, st["median"], st["min"], st["max"]))
+        bar_chart(OUT / "wakeups.svg", f"Queue wait p50 when jobs arrive one at a time ({runs['trickle-50']['runs'][0]['rate']} jobs/s)",
+                  f"{runs['trickle-50']['meta']['repeats']} repeats each. 250 ms, 20 ms: polling only, at that interval. LISTEN: wake-ups plus 250 ms polling",
+                  bars, "milliseconds", digits=1)
+        charts.append("![Queue wait with and without LISTEN wake-ups](docs/bench/wakeups.svg)")
+        t = runs["trickle-50"]
+        for w in sorted({k[0] for k in g}):
+            a, b = stat(g[(w, 250.0, False)], "wait_p50_ms"), stat(g[(w, 250.0, True)], "wait_p50_ms")
+            headline.append(f"| Median queue wait, jobs arriving one at a time, {w} workers | {a['median']:,.1f} ms (polling every 250 ms) | {b['median']:,.1f} ms "
+                            f"(LISTEN/NOTIFY) | [raw]({t['path']}/runs.jsonl) |")
+    reg = sorted((runs[k] for k in runs if k.startswith("regress")), key=lambda f: f["name"])
+    if len(reg) >= 2:
+        md += section_regress(reg) + [""]
     replace_block(ROOT / "BENCHMARKS.md", "generated", "\n".join(md))
     if headline:
         replace_block(ROOT / "README.md", "bench-headline", "\n".join(

@@ -1,0 +1,53 @@
+{
+  "batch": [
+    "all"
+  ],
+  "batch_writers": [
+    2
+  ],
+  "command": "./relayq-bench bench --jobs 10000 --workers 1 --repeats 5 --warmup 500 --out /tmp/claude-0/s/374486712803/scratchpad/bench-out/v3b --label regress1-bo-3",
+  "definitions": {
+    "concurrent": "start workers, then enqueue in batches of 100 as fast as possible; e2e = first enqueue to last success",
+    "phased": "enqueue all jobs (batched INSERT, 500 per statement), then start workers and time until all succeed",
+    "queue_wait": "job_attempts.started_at - eligible_at (database clock). In phased mode this is time spent in the backlog."
+  },
+  "dirty": false,
+  "dirty_files": "",
+  "go": "go1.27.5",
+  "go_sum_sha256": "90f48a605768fc3f5813e27cd5c63e854f07b8d1d92a5f6d7f9b9862e02ea445",
+  "handler_ms": 0,
+  "hardware": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "logical_cpus": 4,
+    "memory": "16473340 kB",
+    "os": "linux/amd64"
+  },
+  "jobs": 10000,
+  "modes": [
+    "phased"
+  ],
+  "pools": [
+    12
+  ],
+  "postgres": "PostgreSQL 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+  "prepared": [
+    true
+  ],
+  "repeats": 5,
+  "revision": "b1aee847d0fe1eb062fe7dab284f1436606ca3d4",
+  "schema_version": 2,
+  "seed": 1,
+  "started_at": "2026-12-22T04:52:19Z",
+  "units": {
+    "*_ms": "milliseconds",
+    "*_rate": "jobs/s",
+    "*_s": "seconds (wall clock)",
+    "activity_samples": "pg_stat_activity samples of bench backends every 50 ms, by state/wait_event",
+    "client_cpu_s": "user+sys CPU seconds of the bench process (workers run in-process)",
+    "machine_busy_pct": "whole-machine non-idle CPU from /proc/stat during the timed phase (includes PostgreSQL when local)"
+  },
+  "warmup_jobs": 500,
+  "workers": [
+    1
+  ]
+}

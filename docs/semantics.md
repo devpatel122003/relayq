@@ -62,8 +62,11 @@ with c as (select id from jobs
            where queue = $1 and status in ('ready','scheduled') and run_at <= now()
            order by priority desc, run_at, id
            limit 1 for update skip locked)
-update jobs ... set status='running', lease_token=gen_random_uuid(), lease_expires_at=now()+lease ...
+update jobs ... set status='running', lease_token=$token, lease_expires_at=now()+lease ...
 ```
+
+The worker picks the lease token (a random UUID) before it sends the claim.
+That matters when the reply is lost: see [Lost claim replies](#lost-claim-replies).
 
 `SKIP LOCKED` lets concurrent workers pass over rows another claim is locking
 instead of queueing behind it. The ordering is queue, then priority, then due
@@ -88,6 +91,33 @@ same way, and each row in a batched completion is fenced by its own token and
 expiry: a stale lease in the batch is rejected and recorded, the others
 commit. Failures, releases and renewals are not batched. See
 [BENCHMARKS.md](../BENCHMARKS.md#fixing-it-batched-claims-and-completions).
+
+**Waking up.** `Enqueue` sends a PostgreSQL `NOTIFY` in the same statement as
+the insert, so it is delivered only if the insert commits. Each worker
+process keeps one extra connection that `LISTEN`s and wakes one idle slot per
+new job (every slot for a batch, or after the listening connection
+reconnects, when notifications may have been missed). Slots still poll every
+`PollInterval`, because jobs that become due later (scheduled, retried) send
+no notification. With `NoListen`, slots find work only by polling.
+`TestEnqueueWakesIdleWorker` uses a 5 second poll and expects the job to
+start within 3 seconds; its control run without `LISTEN` must not.
+
+## Lost claim replies
+
+A claim can commit and then lose its reply (the connection drops at that
+moment). The worker then holds a lease it does not know about. Because the
+worker chose the tokens before sending the claim, it can fix this: when a
+claim statement fails for any reason, the worker calls `ReleaseClaims` with
+those tokens. Jobs holding them go straight back to ready, the attempt is not
+counted, and the job keeps its place in the queue. If the claim never
+committed, the tokens match nothing and the call changes nothing. Recovered
+jobs are counted in `relayq_claims_recovered_total`.
+
+If the database cannot be reached for that call either (3 tries), the jobs
+wait for their leases to expire, as before. `TestLostClaimReplyIsReleasedAtOnce`
+makes the first claim commit and then report a connection error; with a
+30 second lease the pool must still finish within a few seconds, batched and
+unbatched. Without the release it waits for the lease and fails.
 
 ## Leases and heartbeats
 
@@ -187,7 +217,13 @@ contexts are cancelled with `ErrShutdown`, and jobs that return an error are
 Release gives the attempt back (`attempts` is decremented), so a job that keeps
 getting caught by deploys does not run out of retries
 (`TestReleaseGivesTheAttemptBack`). A worker that has started shutting down
-does not claim new jobs.
+does not claim new jobs, even from the next queue in its rotation
+(`TestNoClaimAfterShutdownStarts`).
+
+`relayq drain` exits once its queues have no ready or running jobs and none
+scheduled within `--idle-horizon` (default: the retry cap, 5 minutes), so it
+still waits for retries of the jobs it ran but not for a job planned for
+tomorrow (`TestDrainIgnoresJobsScheduledLater`).
 
 ## Database failures
 
@@ -199,29 +235,22 @@ which is the at-least-once case the handler must already tolerate.
 `TestSurvivesConnectionLoss` kills the pool's connections mid-run;
 `TestSurvivesDatabaseRestart` restarts PostgreSQL in immediate mode.
 
-## Known gaps
+If renewals keep failing, the heartbeat never sleeps past the locally tracked
+lease deadline: the handler is cancelled when the lease runs out, not at the
+next retry after it, so it stops before the database could hand the job to
+another worker (`TestHeartbeatCancelsAtDeadlineWhenRenewalsFail`).
 
-Found in review and not fixed in this branch:
+## Limits
 
-- **Claim reply lost after commit.** If the claim transaction commits but the
-  reply never reaches the worker (connection drops at that moment), the worker
-  does not know it holds the job. Nothing breaks: the lease expires, the job is
-  reaped and retried, and the attempt counts against `max_attempts`. The cost
-  is one wasted attempt and one lease period of delay. With batched claims,
-  one lost reply can strand every job in that batch (at most the worker's
-  concurrency) in the same way. A batch statement that fails outright fails
-  every request in it; those slots back off and claim again.
-- **Drain waits for future work.** `relayq drain` exits when its queues have
-  no ready, running *or scheduled* jobs, so a job scheduled for tomorrow keeps
-  it running. Use `worker` with a signal for long-lived processes.
-- **Reset drops dependent objects.** `demo-reset` and the test helpers run
-  `DROP SCHEMA ... CASCADE` on the guarded schema. Anything another user
-  created inside that schema, or that depends on it (a view in another
-  schema, for example), is dropped too. The guard limits this to marked
-  disposable databases and `relayq_demo*`, `relayq_bench_*`, `relayq_test_*`
-  schemas.
-- No regression test for two of the review fixes (heartbeat sleep capped at
-  the deadline, no claims after shutdown starts): both depend on timing that
-  is hard to force in a test. They are covered by code review and by the
-  shutdown and long-handler tests passing, not by a test that fails without
-  the fix.
+- **At least once, not exactly once.** A handler can run more than once (a
+  crash after the work but before the acknowledgement). Fencing protects the
+  job row; side effects need their own idempotency key, like the demo's
+  receipt.
+- **Lost claim reply while the database is unreachable.** Covered above:
+  the jobs wait for lease expiry and lose one attempt.
+- **Resets refuse rather than clean up.** `demo-reset` and the test helpers
+  drop only the tables and function RelayQ's migrations create, then the
+  schema with `RESTRICT`, in one transaction. If anything else lives in the
+  schema or depends on it (a view in another schema, for example), PostgreSQL
+  refuses and nothing is dropped (`TestDropSchemaRefusesForeignObjects`). You
+  remove those objects yourself.

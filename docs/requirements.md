@@ -38,6 +38,9 @@ a job, and show honestly where at-least-once delivery stops protecting you.
 | O4 | Schema changes are versioned migrations with an upgrade test from the original schema | `store/migrations`, `TestUpgradeFromBaseline` |
 | O5 | Destructive commands only run against a marked, disposable database with explicit opt-in and a scoped role | `store/safety.go`, `TestRefusesUnmarkedDatabase` |
 | O6 | Every accepted job ID can be reconciled against its final or active state | `relayq reconcile --ids`, benchmark validation |
+| O7 | A claim whose reply is lost does not strand its jobs until lease expiry | `ReleaseClaims`, `TestLostClaimReplyIsReleasedAtOnce` |
+| O8 | An idle worker starts a new job without waiting for its next poll | `LISTEN/NOTIFY`, `TestEnqueueWakesIdleWorker` |
+| O9 | A reset never drops objects RelayQ did not create | `Store.DropSchema`, `TestDropSchemaRefusesForeignObjects` |
 
 ## Non-goals for this version
 

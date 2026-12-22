@@ -19,6 +19,10 @@ describe this implementation on this hardware, not a production deployment.
 - **Concurrent mode.** Start workers, then enqueue in batches of 100 as fast as
   possible. *End-to-end rate* is jobs divided by the time from the first
   enqueue to the last success.
+- **Trickle mode.** Start workers, wait 1 second so every slot has gone idle,
+  then enqueue one job at a time at a fixed rate (`--rate`). This measures how
+  quickly an idle worker notices new work (queue wait) and how many claim
+  statements, including empty polls, that costs.
 - **Repeats and order.** Every configuration runs the stated number of times.
   Odd repeats run the configurations in reverse order so slow drift of the
   machine does not favour one end of the sweep. A warmup run is discarded.
@@ -49,6 +53,9 @@ go build -o relayq-bench .
 ./relayq-bench bench --jobs 3000   --workers 1,10 --pool 12 --prepared true,false --repeats 5 --warmup 500 --label prepare-ab
 ./relayq-bench bench --jobs 10000  --workers 16 --pool 4,8,16,32 --repeats 5 --warmup 500 --label pool-sweep-10k
 ./relayq-bench bench --jobs 100000 --workers 1,4,10,16,32 --pool 12 --repeats 5 --warmup 1000 --timeout 30m --label char-100k
+./relayq-bench bench --jobs 10000  --workers 1,4,10,16,32 --batch none,complete,all --repeats 5 --warmup 500 --label batch-ab-10k
+./relayq-bench bench --jobs 5000   --workers 1,4,10,16,32,64 --batch none,all --handler-ms 5 --repeats 5 --warmup 500 --label handler-5ms
+./relayq-bench bench --modes trickle --jobs 1000 --rate 50 --workers 4,16 --notify true,false --poll 250ms,20ms --repeats 5 --warmup 0 --label trickle-50
 python3 scripts/bench_report.py bench-results/*
 ```
 
@@ -179,6 +186,34 @@ Ceiling = workers × 1000 / 50: the rate if every worker spent all its time insi
 | 64 | 1,280 | 1,152 (1,130–1,158) | 1,126 (1,102–1,144) | 90% / 88% | 0.62 / 0.22 | 2.03 → 1.26 |
 
 ![Drain rate with 50 ms handlers](docs/bench/handler-50ms.svg)
+
+### Waking idle workers: one job at a time, 50 jobs/s, pool of 12
+
+1,000 jobs per run, enqueued one by one at a steady 50 jobs/s (trickle mode), so workers are idle most of the time. Revision `007429de5088`, schema v2, seed 1, 5 repeats in alternating order after a 0-job warmup. Raw data: [`bench/runs/20261222T042850Z-007429de5088-trickle-50`](bench/runs/20261222T042850Z-007429de5088-trickle-50/runs.jsonl).
+
+Queue wait = claim time minus enqueue time, by database clock. Claim statements per job include the empty polls an idle worker sends.
+
+| Workers | Poll interval | LISTEN wake-ups | Queue wait p50, ms | Queue wait p95, ms | Claim statements per job |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 4 | 20 ms | off | 5.4 (5.2–6.0) | 14.4 (14.2–15.0) | 5.08 |
+| 4 | 20 ms | on | 0.9 (0.9–1.0) | 2.0 (1.7–3.0) | 5.29 |
+| 4 | 250 ms | off | 42.6 (41.2–44.1) | 146.8 (127.0–154.6) | 1.35 |
+| 4 | 250 ms | on | 1.0 (0.9–1.0) | 2.2 (1.9–2.6) | 2.20 |
+| 16 | 20 ms | off | 2.0 (1.9–2.0) | 5.2 (5.0–5.3) | 17.44 |
+| 16 | 20 ms | on | 0.9 (0.9–0.9) | 1.8 (1.5–2.4) | 17.66 |
+| 16 | 250 ms | off | 11.2 (10.8–11.5) | 42.4 (41.2–44.9) | 2.40 |
+| 16 | 250 ms | on | 1.0 (0.9–1.0) | 2.2 (1.9–2.4) | 2.57 |
+
+![Queue wait with and without LISTEN wake-ups](docs/bench/wakeups.svg)
+
+### Regression check: claim changes against the previous revision
+
+Phased drain of 10,000 jobs, pool of 12. `b1aee847d0fe` (before) and `007429de5088` (after the lost-reply and LISTEN changes) were run in turn, one revision after the other, 10 folders in all. Raw data: [1](bench/runs/20261222T044254Z-b1aee847d0fe-regress-bo-1/runs.jsonl), [2](bench/runs/20261222T044348Z-007429de5088-regress-bn-1/runs.jsonl), [3](bench/runs/20261222T044443Z-b1aee847d0fe-regress-bo-2/runs.jsonl), [4](bench/runs/20261222T044536Z-007429de5088-regress-bn-2/runs.jsonl), [5](bench/runs/20261222T044715Z-b1aee847d0fe-regress1-bo-1/runs.jsonl), [6](bench/runs/20261222T044832Z-007429de5088-regress1-bn-1/runs.jsonl), [7](bench/runs/20261222T044946Z-b1aee847d0fe-regress1-bo-2/runs.jsonl), [8](bench/runs/20261222T045106Z-007429de5088-regress1-bn-2/runs.jsonl), [9](bench/runs/20261222T045219Z-b1aee847d0fe-regress1-bo-3/runs.jsonl), [10](bench/runs/20261222T045328Z-007429de5088-regress1-bn-3/runs.jsonl).
+
+| Workers | Runs per revision | `b1aee847d0fe`, jobs/s | `007429de5088`, jobs/s | Change |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 21 | 680 (598–790) | 695 (523–739) | 1.02x |
+| 32 | 6 | 3,960 (3,894–4,106) | 3,892 (3,767–3,985) | 0.98x |
 <!-- generated:end -->
 
 ## Finding the bottleneck before changing anything
@@ -370,6 +405,51 @@ explained yet. The likely candidates, none of them measured, are CPU power
 states on the VM and the claim and complete commits that follow the receipt
 also running slower than in a hot loop.
 
+## Waking idle workers: LISTEN/NOTIFY
+
+**The problem.** A worker with nothing to do polls: every `PollInterval`
+(default 250 ms) each idle slot sends a claim that usually finds nothing. A
+new job therefore waits, on average, around half a poll interval divided
+among the idle slots, and polling faster to cut that wait means many more
+empty claims hitting the database.
+
+**The change** (`Store.Listen`, `Pool.wake`). `Enqueue` now sends a
+PostgreSQL `NOTIFY` in the same statement as the insert, so it is delivered
+only after the job is committed and visible. Each worker process keeps one
+extra connection that `LISTEN`s and wakes one idle slot per new job (every
+slot for a batch). Polling stays on for jobs that become due later and for
+notifications missed during a reconnect.
+
+**One trap on the way.** The first version woke every idle slot for each
+job. In a smoke run with 4 workers that sent 4.5 claim statements per job,
+against 1.4 with plain polling, because all but one slot found nothing. Waking
+one slot per job (and all of them only for a batch) brought it to about 2 per
+job: the claim that takes the job, and the empty claim the slot sends when it
+loops back after finishing.
+
+**Result** (trickle mode, 1,000 jobs at 50 jobs/s, table above):
+
+- 4 workers polling every 250 ms: queue wait p50 fell from 42.6 ms to 1.0 ms
+  and p95 from 146.8 ms to 2.2 ms. Claim statements per job rose from 1.35 to
+  2.20.
+- 16 workers: p50 from 11.2 ms to 1.0 ms, p95 from 42.4 ms to 2.2 ms;
+  statements per job from 2.40 to 2.57.
+- Polling every 20 ms instead is the obvious alternative. It got p50 to
+  5.4 ms with 4 workers and 2.0 ms with 16, but cost 5.08 and 17.44 claim
+  statements per job. `LISTEN` with the default 250 ms poll is faster than
+  that and sends a fraction of the statements.
+- At this rate the machine was mostly idle either way (7 to 15% busy), so
+  these runs say nothing about throughput.
+
+**No throughput cost.** The same commit also changed the claim statement
+(worker-chosen tokens). The regression table above compares it with the
+previous revision, run one after the other: 1.02x at 1 worker (21 runs each)
+and 0.98x at 32 workers (6 runs each), both within run-to-run variation. The
+first 6-run comparison at 1 worker showed 0.93x; 15 more runs each put it at
+parity, which is why the 1-worker row has more runs. The VM was about half
+as fast during these runs as during the batching runs (680 against 1,268
+jobs/s at 1 worker), so compare only within the table.
+
 ### Note on "dirty tree"
 
 `meta.json` for all four recorded runs says `dirty: true`. The runs were made
@@ -405,11 +485,15 @@ modified files in `dirty_files`, so later runs will not repeat this.
 - One million jobs: skipped to keep the session within its time budget. Not
   extrapolated.
 - Separate database host, other PostgreSQL settings (`max_wal_size`,
-  `wal_buffers`, `commit_delay`), `LISTEN/NOTIFY` wake-ups instead of polling.
+  `wal_buffers`, `commit_delay`).
+- Enqueue throughput with `NOTIFY` under heavy single-row load. PostgreSQL
+  serializes notifications at commit, so very high rates of single-row
+  enqueues may contend there; the batched enqueue sends one notification per
+  statement. Not measured.
 
 ## Earlier numbers
 
-`results.jsonl` holds the original version's 1,000-job rates (about 265, 554
+[`docs/evidence/v1-results.jsonl`](docs/evidence/v1-results.jsonl) holds the original version's 1,000-job rates (about 265, 554
 and 803 jobs/s at 1, 4 and 10 workers). That run had no Git revision, one pass
 per configuration, and other tests running at the same time, so it is kept for
 history only and not compared with the runs above.

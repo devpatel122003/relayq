@@ -6,7 +6,7 @@
 # Runs in its own schema (RELAYQ_SCHEMA, default relayq_demo), which it drops
 # and recreates, and only on a database commented 'relayq:disposable'.
 set -eu
-if [ "${DISPOSABLE:-}${RELAYQ_DISPOSABLE:-}" != yes ]; then
+if [ "${DISPOSABLE:-}" != yes ] && [ "${RELAYQ_DISPOSABLE:-}" != yes ]; then
   echo "use a fresh disposable database and set DISPOSABLE=yes" >&2
   exit 1
 fi

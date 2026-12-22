@@ -76,6 +76,45 @@ jobs:
       - name: Benchmark smoke (tiny, not a measurement)
         run: go run . bench --jobs 200 --workers 1,4 --modes phased,concurrent --repeats 1 --warmup 0 --out "$RUNNER_TEMP/bench"
 
+  # The README quick start, run as written against the Docker Compose
+  # database, so the documented setup is checked on every push.
+  quickstart:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RELAYQ_DATABASE_URL: postgres://relayq_dev:relayq_local_only@127.0.0.1:55432/relayq_dev?sslmode=disable
+      RELAYQ_TEST_DATABASE_URL: postgres://relayq_dev:relayq_local_only@127.0.0.1:55432/relayq_dev?sslmode=disable
+      RELAYQ_UNMARKED_DATABASE_URL: postgres://relayq_dev:relayq_local_only@127.0.0.1:55432/relayq_dev_unmarked?sslmode=disable
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Start the database with Docker Compose
+        run: docker compose up -d --wait
+      - name: Crash demo
+        run: |
+          DISPOSABLE=yes sh demo.sh | tee demo.out
+          grep -q "status=succeeded  attempts=2  receipts=1" demo.out
+      - name: API, worker and a submitted job
+        run: |
+          export RELAYQ_SCHEMA=relayq_demo
+          ./relay api > api.log 2>&1 &
+          ./relay worker > worker.log 2>&1 &
+          for i in $(seq 50); do curl -fsS http://127.0.0.1:8080/healthz > /dev/null && break; sleep 0.2; done
+          ./relay submit --key order-42 --payload '{"amount_cents":700}' --wait 10s | tee submit.out
+          grep -q '"status":"succeeded"' submit.out
+      - name: Tests against the Compose database
+        run: go test -count=1 -timeout 10m ./...
+      - name: Logs on failure
+        if: failure()
+        run: cat api.log worker.log || true
+      - name: Clean up
+        if: always()
+        run: docker compose down -v
+
   clients:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
