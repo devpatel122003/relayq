@@ -130,6 +130,14 @@ func (s *Store) fenced(ctx context.Context, l *Lease, op string, err error) erro
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	// A retried write can find no row because the first try committed and only
+	// the reply was lost. Only this attempt's own fenced writes set an outcome
+	// other than 'expired' (which the reaper sets), so that case is detectable.
+	var outcome sql.NullString
+	if s.DB.QueryRowContext(ctx, `select outcome from job_attempts where job_id=$1 and attempt=$2`, l.ID, l.AttemptSeq).Scan(&outcome) == nil &&
+		outcome.Valid && outcome.String != "expired" {
+		return nil
+	}
 	// Best effort audit of the rejected write; the job row is untouched.
 	_ = s.AddEvent(ctx, l.ID, l.AttemptSeq, "stale_ack_rejected", map[string]string{"op": op, "token": l.Token})
 	return ErrLeaseLost
@@ -150,7 +158,7 @@ func (s *Store) Fail(ctx context.Context, l *Lease, p FailParams) (string, error
 	err := s.hotRow(ctx, `
 with u as (
   update jobs set
-    status = case when $4 then 'dead' when cancel_requested then 'cancelled'
+    status = case when cancel_requested then 'cancelled' when $4 then 'dead'
                   when attempts >= max_attempts then 'dead' else 'scheduled' end,
     run_at = case when $4 or cancel_requested or attempts >= max_attempts then run_at
                   else now() + make_interval(secs => $5) end,
@@ -167,14 +175,16 @@ select status from u`, l.ID, l.Token, p.Err, p.Permanent, p.Delay.Seconds()).Sca
 	return status, s.fenced(ctx, l, "fail", err)
 }
 
-// Release hands a job back as ready without counting it as a failure. Workers
-// use it when shutdown interrupts a handler.
+// Release hands a job back as ready without counting it as a failure: the
+// attempt budget is given back (attempts - 1), while attempt_seq keeps the row.
+// Workers use it when shutdown interrupts a handler.
 func (s *Store) Release(ctx context.Context, l *Lease, reason string) error {
 	var id int64
 	err := s.hotRow(ctx, `
 with u as (
   update jobs set status = case when cancel_requested then 'cancelled' else 'ready' end,
     finished_at = case when cancel_requested then now() end,
+    attempts = greatest(attempts - 1, 0),
     run_at=now(), lease_token=null, lease_expires_at=null, last_error=$3, updated_at=now()
   where `+owned+` returning id, attempt_seq, status),
 a as (update job_attempts t set finished_at=clock_timestamp(),

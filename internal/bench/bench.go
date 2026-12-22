@@ -256,7 +256,7 @@ func cmdOut(name string, args ...string) string {
 func collectMeta(ctx context.Context, s *store.Store, c Config, argv []string) map[string]any {
 	var pg string
 	s.DB.QueryRowContext(ctx, `select version()`).Scan(&pg)
-	dirty := cmdOut("git", "status", "--porcelain")
+	dirty := cmdOut("git", "status", "--porcelain", "--untracked-files=no")
 	sum := "unknown"
 	if b, err := os.ReadFile("go.sum"); err == nil {
 		h := sha256.Sum256(b)
@@ -275,7 +275,7 @@ func collectMeta(ctx context.Context, s *store.Store, c Config, argv []string) m
 		mem = strings.TrimSpace(strings.SplitN(strings.SplitN(string(b), "\n", 2)[0], ":", 2)[1])
 	}
 	return map[string]any{
-		"revision": cmdOut("git", "rev-parse", "HEAD"), "dirty": dirty != "" && dirty != "unknown",
+		"revision": cmdOut("git", "rev-parse", "HEAD"), "dirty": dirty != "" && dirty != "unknown", "dirty_files": dirty,
 		"schema_version": store.LatestVersion(), "seed": c.Seed, "jobs": c.Jobs, "workers": c.Workers, "pools": c.Pools,
 		"modes": c.Modes, "prepared": c.Prepared, "repeats": c.Repeats, "warmup_jobs": c.Warmup, "handler_ms": c.HandlerMS,
 		"hardware": map[string]any{"cpu": cpu, "logical_cpus": runtime.NumCPU(), "memory": mem, "os": runtime.GOOS + "/" + runtime.GOARCH},

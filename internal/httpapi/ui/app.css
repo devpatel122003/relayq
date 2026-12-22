@@ -1,3 +1,5 @@
+/* Classes below set display, which would otherwise override the hidden attribute. */
+[hidden] { display: none !important; }
 :root {
   --bg: #f7f7f5; --fg: #17181a; --muted: #55595f; --card: #ffffff; --line: #d5d7da;
   --accent: #0b5cad; --focus: #c2410c;

@@ -446,3 +446,51 @@ func TestSchedulesMissedRunsAndRacingSchedulers(t *testing.T) {
 		t.Fatalf("skip next_run_at %v not after now %v", sc.NextRunAt, now)
 	}
 }
+
+// Review fixes (regressions).
+
+func TestReleaseGivesTheAttemptBack(t *testing.T) {
+	s := testdb.New(t, 4)
+	r := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "k", Payload: json.RawMessage(`1`), MaxAttempts: 1})
+	l := claim(t, s, "q", time.Second)
+	if err := s.Release(ctx, l, "shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	if j := status(t, s, r.ID); j.Status != store.Ready || j.Attempts != 0 || j.AttemptSeq != 1 {
+		t.Fatalf("after release: %s attempts=%d seq=%d", j.Status, j.Attempts, j.AttemptSeq)
+	}
+	// The one real attempt is still available: a retryable failure now hits the cap.
+	l = claim(t, s, "q", time.Second)
+	if st, err := s.Fail(ctx, l, store.FailParams{Err: "x"}); err != nil || st != store.Dead || l.AttemptSeq != 2 {
+		t.Fatal(st, err, l.AttemptSeq)
+	}
+}
+
+func TestRetriedWriteAfterLostReplyIsNotStale(t *testing.T) {
+	s := testdb.New(t, 4)
+	r := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "k", Payload: json.RawMessage(`1`)})
+	l := claim(t, s, "q", time.Second)
+	if err := s.Complete(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	// Same write again, as a worker does when the first reply was lost.
+	if err := s.Complete(ctx, l); err != nil {
+		t.Fatalf("retry of a committed write reported %v", err)
+	}
+	tl, _ := s.Timeline(ctx, r.ID)
+	for _, e := range tl.Events {
+		if e.Kind == "stale_ack_rejected" {
+			t.Fatal("false stale_ack_rejected event")
+		}
+	}
+}
+
+func TestCancelWinsOverPermanentFailure(t *testing.T) {
+	s := testdb.New(t, 4)
+	r := enqueue(t, s, store.EnqueueParams{Queue: "q", Key: "k", Payload: json.RawMessage(`1`)})
+	l := claim(t, s, "q", time.Second)
+	s.Cancel(ctx, r.ID)
+	if st, err := s.Fail(ctx, l, store.FailParams{Err: "bad", Permanent: true}); err != nil || st != store.Cancelled {
+		t.Fatal(st, err)
+	}
+}

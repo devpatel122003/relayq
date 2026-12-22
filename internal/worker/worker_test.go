@@ -535,3 +535,81 @@ func TestRetryDelayIsCappedWithJitter(t *testing.T) {
 		t.Fatal("IsPermanent")
 	}
 }
+
+// Full profile only (scripts/restart-test.sh): PostgreSQL itself is restarted
+// in immediate mode while jobs run. Workers must back off, reconnect and
+// finish every job with one receipt.
+func TestSurvivesDatabaseRestart(t *testing.T) {
+	restart := os.Getenv("RELAYQ_RESTART_CMD")
+	if restart == "" {
+		t.Skip("set RELAYQ_RESTART_CMD (scripts/restart-test.sh does)")
+	}
+	s := testdb.New(t, 8)
+	keys, payloads := make([]string, 1000), make([]string, 1000)
+	for i := range keys {
+		keys[i], payloads[i] = fmt.Sprint(i), `{"sleep_ms":5}`
+	}
+	ids, err := s.EnqueueBatch(bg, "demo", keys, payloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := cfg("demo")
+	c.Concurrency = 4
+	c.Lease = 2 * time.Second
+	c.ExitWhenIdle = true
+	p := pool(t, s, c, demoHandlers())
+	ctx, cancel := context.WithTimeout(bg, 3*time.Minute)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { p.Run(ctx); close(done) }()
+	time.Sleep(500 * time.Millisecond)
+	out, err := exec.Command("sh", "-c", restart).CombinedOutput()
+	if err != nil {
+		t.Fatalf("restart failed: %v\n%s", err, out)
+	}
+	t.Log("PostgreSQL restarted")
+	<-done
+	if ctx.Err() != nil {
+		t.Fatal("pool did not finish after the restart")
+	}
+	counts, err := s.StatusCounts(bg, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts[store.Succeeded] != len(ids) || count(t, s, `select count(*) from receipts`) != len(ids) {
+		t.Fatalf("after restart: %v", counts)
+	}
+	m := p.Metrics()
+	t.Logf("claim errors=%v finish errors=%v heartbeat errors=%v reap errors=%v lease expiries=%d retries=%d",
+		m.DBErrors.Value("claim"), m.DBErrors.Value("finish"), m.HeartbeatFails.Value("demo"), m.DBErrors.Value("reap"),
+		count(t, s, `select count(*) from job_events where kind='lease_expired'`),
+		count(t, s, `select count(*) from job_events where kind='retry_scheduled'`))
+}
+
+// A handler that ignores cancellation: after the drain timeout plus one lease,
+// Run gives up and the heartbeat must stop, so the lease expires and another
+// worker can take the job.
+func TestAbandonedHandlerStopsRenewing(t *testing.T) {
+	s := testdb.New(t, 4)
+	id := enqueue(t, s, "stuck", "k", `1`)
+	block := make(chan struct{})
+	defer close(block)
+	h := map[string]worker.Handler{"stuck": func(ctx context.Context, j *worker.Job) error { <-block; return nil }}
+	c := cfg("stuck")
+	c.Lease = 300 * time.Millisecond
+	c.DrainTimeout = 100 * time.Millisecond
+	p := pool(t, s, c, h)
+	ctx, cancel := context.WithCancel(bg)
+	done := make(chan error)
+	go func() { done <- p.Run(ctx) }()
+	waitFor(t, "running", 5*time.Second, func() bool { j, _ := s.Get(bg, id); return j.Status == store.Running })
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("Run should report handlers that ignored cancellation")
+	}
+	waitFor(t, "lease to expire", 3*time.Second, func() bool {
+		var expired bool
+		s.DB.QueryRow(`select lease_expires_at < clock_timestamp() from jobs where id=$1`, id).Scan(&expired)
+		return expired
+	})
+}

@@ -96,6 +96,7 @@ type Pool struct {
 	inFlight atomic.Int64
 	claims   atomic.Uint64
 	stopping atomic.Bool
+	abandon  chan struct{} // closed when Run gives up on handlers that ignore cancellation
 
 	rmu sync.Mutex
 	rng *rand.Rand
@@ -153,7 +154,7 @@ func New(s *store.Store, cfg Config, handlers map[string]Handler) (*Pool, error)
 		seed = rand.Uint64()
 	}
 	p := &Pool{cfg: cfg, s: s, handlers: handlers, log: cfg.Logger.With("worker", cfg.ID), m: cfg.Metrics,
-		sems: map[string]chan struct{}{}, rng: rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))}
+		sems: map[string]chan struct{}{}, abandon: make(chan struct{}), rng: rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))}
 	for q, n := range cfg.QueueLimits {
 		if n > 0 {
 			p.sems[q] = make(chan struct{}, n)
@@ -243,7 +244,8 @@ func (p *Pool) Run(ctx context.Context) error {
 		select {
 		case <-done:
 		case <-time.After(p.cfg.Lease):
-			err = errors.New("handlers ignored cancellation; their leases will expire and be reaped")
+			close(p.abandon) // stop renewing: let the leases expire so other workers can take the jobs
+			err = errors.New("handlers ignored cancellation; heartbeats stopped, their leases will expire and be reaped")
 		}
 	}
 	stopBg()
@@ -282,6 +284,9 @@ func (p *Pool) slot(ctx, hctx context.Context, i int) {
 	for ctx.Err() == nil {
 		ran, failed := false, false
 		for k := 0; k < n && !ran && !failed; k++ {
+			if ctx.Err() != nil {
+				return // shutdown started: claim nothing more
+			}
 			q := p.cfg.Queues[(next+k)%n]
 			if !p.acquire(q) {
 				continue
@@ -439,11 +444,16 @@ func (p *Pool) heartbeat(l *store.Lease, claimStarted time.Time, cancel context.
 	defer close(done)
 	interval := time.Duration(float64(p.cfg.Lease) * p.cfg.HeartbeatFraction)
 	deadline := claimStarted.Add(p.cfg.Lease)
-	t := time.NewTimer(interval)
+	// Never sleep past the local deadline: the handler must be cancelled
+	// before the database could hand the job to someone else.
+	wait := func(d time.Duration) time.Duration { return max(min(d, time.Until(deadline)), 0) }
+	t := time.NewTimer(wait(interval))
 	defer t.Stop()
 	for {
 		select {
 		case <-stop:
+			return
+		case <-p.abandon:
 			return
 		case <-t.C:
 		}
@@ -464,7 +474,7 @@ func (p *Pool) heartbeat(l *store.Lease, claimStarted time.Time, cancel context.
 			if cancelReq && !st.cancelReq.Swap(true) {
 				cancel(ErrCancelRequested)
 			}
-			t.Reset(interval)
+			t.Reset(wait(interval))
 		case errors.Is(err, store.ErrLeaseLost):
 			st.lost.Store(true)
 			p.m.LeaseLost.Inc(l.Queue)
@@ -473,7 +483,7 @@ func (p *Pool) heartbeat(l *store.Lease, claimStarted time.Time, cancel context.
 		default:
 			p.m.HeartbeatFails.Inc(l.Queue)
 			p.log.Warn("heartbeat failed", "job", l.ID, "err", err, "lease_left", time.Until(deadline).Round(time.Millisecond))
-			t.Reset(max(interval/4, 10*time.Millisecond))
+			t.Reset(wait(max(interval/4, 10*time.Millisecond)))
 		}
 	}
 }

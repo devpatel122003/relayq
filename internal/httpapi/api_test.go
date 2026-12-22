@@ -164,6 +164,11 @@ func TestOperationsPageIsServed(t *testing.T) {
 	if c := call("GET", "/healthz", "").Code; c != 200 {
 		t.Fatal(c)
 	}
+	// Regression: .banner sets display:flex, which beat the hidden attribute
+	// and showed an empty error banner on every load.
+	if css := call("GET", "/ui/app.css", "").Body.String(); !strings.Contains(css, "[hidden] { display: none !important; }") {
+		t.Fatal("app.css must keep the [hidden] override")
+	}
 }
 
 // The Go client against the real handler: submit retries reuse the key, wait
@@ -221,5 +226,19 @@ func TestGoClientRetriesWithSameKey(t *testing.T) {
 	r, err := client.New(ts.URL).Submit(context.Background(), client.SubmitRequest{Queue: "q", Key: "stable", Payload: json.RawMessage(`1`)})
 	if err != nil || r.ID != 5 || len(bodies) != 3 || bodies[0] != bodies[2] {
 		t.Fatal(r, err, bodies)
+	}
+}
+
+func TestBadInputIsA400NotA500(t *testing.T) {
+	_, call := server(t)
+	for _, body := range []string{
+		`{"queue":"q","key":"k1","payload":1,"priority":99999999999}`,
+		`{"queue":"q","key":"k2","payload":"\u0000"}`,
+		`{"queue":"q","key":"k\u0000","payload":1}`,
+		`{"queue":"q","key":"k3","payload":1,"run_at":"0001-01-01T00:00:00Z","max_attempts":2}`,
+	} {
+		if w := call("POST", "/jobs", body); w.Code != 400 && w.Code != 200 {
+			t.Errorf("%s: got %d %s", body, w.Code, w.Body.String())
+		}
 	}
 }

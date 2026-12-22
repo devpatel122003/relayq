@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lib/pq"
+
 	"github.com/devpatel122003/relayq/internal/obs"
 	"github.com/devpatel122003/relayq/internal/store"
 )
@@ -41,6 +43,7 @@ type Server struct {
 	receipts *obs.GaugeVec
 
 	mu       sync.Mutex
+	promMu   sync.Mutex // one scrape at a time: gauges are reset, refilled, then written
 	cached   *store.Overview
 	cachedAt time.Time
 }
@@ -87,6 +90,10 @@ func (a *Server) dbErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, apiError{404, "not_found", "no job with that id"})
+	case errors.Is(err, context.Canceled):
+		// client went away; nothing useful to send
+	case isDataError(err):
+		writeErr(w, apiError{400, "invalid_request", "value rejected by the database: " + err.Error()})
 	case store.IsTransient(err):
 		a.log.Warn("database unavailable", "err", err)
 		writeErr(w, apiError{503, "unavailable", "database unavailable; retry with the same idempotency key"})
@@ -94,6 +101,14 @@ func (a *Server) dbErr(w http.ResponseWriter, err error) {
 		a.log.Error("request failed", "err", err)
 		writeErr(w, apiError{500, "internal", "internal error"})
 	}
+}
+
+// isDataError reports PostgreSQL class 22 (data exception): out-of-range
+// numbers or timestamps, NUL characters in text or JSON. Those are client input
+// problems, not server faults.
+func isDataError(err error) bool {
+	var pe *pq.Error
+	return errors.As(err, &pe) && pe.Code.Class() == "22"
 }
 
 type statusRecorder struct {
@@ -168,6 +183,12 @@ func (a *Server) enqueue(w http.ResponseWriter, r *http.Request) {
 		return
 	case len(req.Payload) == 0 || string(req.Payload) == "null":
 		writeErr(w, apiError{400, "invalid_request", "payload is required"})
+		return
+	case req.Priority < -1000000 || req.Priority > 1000000:
+		writeErr(w, apiError{400, "invalid_request", "priority must be between -1000000 and 1000000"})
+		return
+	case strings.ContainsRune(req.Key, 0):
+		writeErr(w, apiError{400, "invalid_request", "key must not contain NUL"})
 		return
 	case req.MaxAttempts < 0 || req.MaxAttempts > 100:
 		writeErr(w, apiError{400, "invalid_request", "max_attempts must be 1 to 100"})
@@ -365,6 +386,8 @@ func (a *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, legacyMetrics(o))
 		return
 	}
+	a.promMu.Lock()
+	defer a.promMu.Unlock()
 	a.jobs.Reset()
 	a.dueAge.Reset()
 	for _, q := range o.Queues {
