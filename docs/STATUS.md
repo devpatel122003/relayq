@@ -46,7 +46,7 @@ machine did not have; **not run** = deliberately skipped.
 | 7.1 | PROJECT.md turned into requirements | pass | `docs/requirements.md` |
 | 7.2 | 390 px and 1440 px, keyboard, focus, states, reduced motion | pass | `RELEASE.md#operations-page`; screen reader not tested |
 | 7.3 | Real capture, social preview, metadata, release notes, article draft | pass | `docs/media/`, `docs/launch/` (nothing applied on GitHub) |
-| 7.4 | Interview notes | pass | `docs/INTERVIEW.md` |
+| 7.4 | Interview notes | removed | written, then deleted at the owner's request; not part of this pull request |
 | 7.5 | Fresh checkout: format, vet, tests, demo, bench smoke | pass | see "Fresh checkout" below |
 | 7.5 | Compose start-up | blocked | no Docker daemon on this machine |
 

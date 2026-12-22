@@ -186,7 +186,6 @@ page), `internal/obs` (metrics, traces), `internal/cli`, `internal/bench`,
 [Benchmarks](BENCHMARKS.md) ·
 [Requirements](docs/requirements.md) ·
 [Demo script](docs/demo.md) ·
-[Interview notes](docs/INTERVIEW.md) ·
 [Verification record](RELEASE.md) ·
 [Status and next steps](docs/STATUS.md) ·
 [Baseline before v2](docs/evidence/baseline.md)
