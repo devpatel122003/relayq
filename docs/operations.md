@@ -11,7 +11,9 @@
 
 `api` and `worker` refuse to start unless the schema is at the version the
 binary expects, so a half-migrated schema is never used. Stop old workers
-before migrating: 0002 renames columns.
+before migrating to 0002: it renames columns. 0003 only changes a storage
+setting on `jobs`, so workers already running keep working; start the new
+binary after migrating.
 
 ## Operations page
 
@@ -100,6 +102,26 @@ relayq schedule --name nightly-report --queue demo --every 24h --missed skip
 
 Any worker started with `--schedules` (the default for `worker`) runs the
 scheduler loop. See [semantics.md](semantics.md#recurring-jobs).
+
+## PostgreSQL settings
+
+Every claim and completion updates the job's row, and because `status` is
+indexed none of those updates are HOT (the cheap kind that skips the
+indexes). Each one leaves a dead row version and dead index entries until
+autovacuum cleans them up, and claims get slower as they pile up: in a
+one-million-job drain throughput fell from about 3,660 to 2,990 jobs/s as
+dead rows grew past 300,000 (BENCHMARKS.md, "One million jobs").
+
+- Migration 0003 sets `autovacuum_vacuum_scale_factor = 0.02` on `jobs`, so
+  autovacuum starts at 2% dead rows instead of 20%.
+- `autovacuum_naptime` is server-wide and defaults to 1 minute, which caps
+  autovacuum at one pass per minute however low the trigger is. Set it to
+  `10s` on the server. `compose.yaml` and `scripts/local-pg.sh` already do;
+  on a managed database, change it in the provider's parameter settings.
+
+Together these kept dead rows under 77,000 and raised one-million-job drain
+throughput from 2,961 to 3,493 jobs/s (median of 2 runs each, alternating).
+Not measured: their effect on a busy server running other workloads.
 
 ## Database safety
 

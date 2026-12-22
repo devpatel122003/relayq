@@ -140,8 +140,13 @@ func TestUpgradeFromBaseline(t *testing.T) {
 		t.Fatalf("baseline trigger wrote %d history rows", hist)
 	}
 	applied, err := s.Migrate(ctx, 0)
-	if err != nil || len(applied) != 1 {
+	if err != nil || len(applied) != store.LatestVersion()-1 {
 		t.Fatal(applied, err)
+	}
+	var opts string
+	s.DB.QueryRow(`select coalesce(array_to_string(reloptions, ','), '') from pg_class where oid = 'jobs'::regclass`).Scan(&opts)
+	if opts != "autovacuum_vacuum_scale_factor=0.02" {
+		t.Errorf("jobs reloptions: %q", opts)
 	}
 	if err := s.RequireCurrent(ctx); err != nil {
 		t.Fatal(err)

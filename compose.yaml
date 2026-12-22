@@ -4,6 +4,10 @@
 services:
   postgres:
     image: postgres:16
+    # Autovacuum checks each database every 10 s instead of every minute, so
+    # the jobs table's 2% vacuum trigger (migration 0003) can act. See
+    # docs/operations.md.
+    command: ["postgres", "-c", "autovacuum_naptime=10s"]
     environment:
       POSTGRES_PASSWORD: localdemo
     ports: ["127.0.0.1:55432:5432"]

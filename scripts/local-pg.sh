@@ -7,7 +7,7 @@ DIR=${RELAYQ_PG_DIR:-/var/tmp/relayq-pg-local}
 PORT=${RELAYQ_PG_PORT:-55498}
 BIN=${PG_BIN:-$(ls -d /usr/lib/postgresql/16/bin 2>/dev/null || dirname "$(command -v initdb)")}
 run() { if [ "$(id -u)" = 0 ]; then su postgres -s /bin/sh -c "$*"; else sh -c "$*"; fi; }
-ctl() { run "$BIN/pg_ctl -D $DIR/data -l $DIR/pg.log -w -t 30 -o '-p $PORT -k $DIR -c listen_addresses=127.0.0.1' $*"; }
+ctl() { run "$BIN/pg_ctl -D $DIR/data -l $DIR/pg.log -w -t 30 -o '-p $PORT -k $DIR -c listen_addresses=127.0.0.1 -c autovacuum_naptime=10s' $*"; }
 case "${1:-}" in
 start)
   if [ ! -d "$DIR/data" ]; then
